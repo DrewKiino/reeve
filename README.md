@@ -45,6 +45,24 @@ Text matches by passage: a line together with the line before it, with line numb
 
 Reeve also records the files each call read or changed: the path given to Read, Edit and Write, and the paths in Bash commands that print or search files, write through a redirect, or run `sed -i`, `cp`, `mv`, `rm`, `tee` or `touch`. Two limits follow from that. A change made by a script the agent ran is not seen. The same file in two checkouts is two paths.
 
+## The board
+
+An experiment in passing what one agent learned to the next.
+
+```
+target/release/reeve board fill --session SESSION.jsonl --finished-before 2026-11-27T17:49:22.148Z --board board.json
+```
+
+`board fill` reads the final report of every subagent of that session that finished before the time given. Each part of a report that cites a file and line becomes one finding.
+
+```
+target/release/reeve board tools --root CODE_FOLDER --board board.json
+```
+
+`board tools` is an MCP server on standard input and output. It gives an agent four tools: `search`, `outline`, `read`, and `findings`, which returns earlier findings with the text their cited lines hold now. Without `--board` there is no `findings` tool. `--describe` prints what was opened and stops.
+
+One test on 2026-12-01 replayed a read-only agent three ways. The stock tools used 7.35M tokens, these tools with findings 7.08M, and these tools without findings 13.35M. Two runs with the stock tools differed by more than that, so the test showed no saving.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
