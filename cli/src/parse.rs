@@ -1,0 +1,553 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+use crate::store::{
+    AgentRow, CompactionRow, PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, Store,
+    ToolCallRow, ToolResultRow, TranscriptFileProgress,
+};
+use crate::timestamp::unix_milliseconds_from_iso_timestamp;
+use crate::transcript_files::TranscriptFile;
+use crate::transcript_records::{
+    ApiRequestRecord, AssistantRecord, CompactBoundaryRecord, ContentBlock, CostStateRecord,
+    RecordHead, TitleRecord, UserRecord,
+};
+
+const READ_BUFFER_BYTES: usize = 1 << 20;
+const LINE_END: u8 = b'\n';
+const SYNTHETIC_MODEL_NAME: &str = "<synthetic>";
+const RECORD_WITHOUT_A_TYPE: &str = "no-type";
+const TOOL_USE_BLOCK: &str = "tool_use";
+const TOOL_RESULT_BLOCK: &str = "tool_result";
+
+const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 22] = [
+    "agent-name",
+    "api-request-blob",
+    "api-request-shape",
+    "artifact-autoreact-ledger",
+    "artifact-comment-monitor",
+    "atis-latch",
+    "attachment",
+    "bridge-session",
+    "data-flow-incomplete",
+    "data-flow-records",
+    "derived-from",
+    "file-history-delta",
+    "file-history-snapshot",
+    "frame-link",
+    "history-suppression",
+    "last-prompt",
+    "mode",
+    "pr-link",
+    "queue-operation",
+    "session-owner",
+    "summary",
+    "tools-used",
+];
+
+const SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE: [&str; 4] = [
+    "api_error",
+    "informational",
+    "local_command",
+    "stop_hook_summary",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RecordHandling {
+    Read,
+    SkippedOnPurpose,
+    NotRecognised,
+}
+
+impl RecordHandling {
+    fn stored_name(self) -> &'static str {
+        match self {
+            RecordHandling::Read => "read",
+            RecordHandling::SkippedOnPurpose => "skipped",
+            RecordHandling::NotRecognised => "not recognised",
+        }
+    }
+}
+
+pub struct RecordTypeTally {
+    pub handling: RecordHandling,
+    pub record_count: u64,
+    pub byte_count: u64,
+}
+
+#[derive(Default)]
+pub struct FileParseOutcome {
+    pub bytes_added: u64,
+    pub lines_added: u64,
+    pub unparseable_lines: u64,
+    pub was_read_again_from_its_first_line: bool,
+    pub synthetic_assistant_entries: u64,
+    pub requests_held_by_another_file: u64,
+    pub tool_results_without_a_call: u64,
+    pub sidechain_entries_in_a_main_thread_file: u64,
+    pub record_type_tallies: HashMap<String, RecordTypeTally>,
+}
+
+enum RecordKind {
+    Assistant,
+    User,
+    ApiRequest,
+    CompactBoundary,
+    Title,
+    CostState,
+    Other(RecordHandling),
+}
+
+struct FileReading<'reading> {
+    store: &'reading Store,
+    transcript_file: &'reading TranscriptFile,
+    transcript_file_id: i64,
+    outcome: FileParseOutcome,
+    request_is_held_by_another_file: HashMap<String, bool>,
+    session_facts: SessionFacts,
+    harness_version: Option<String>,
+}
+
+pub fn parse_transcript_file(
+    store: &Store,
+    transcript_file: &TranscriptFile,
+) -> Result<FileParseOutcome, String> {
+    let transcript_path = transcript_file.path.display().to_string();
+    let checkpoint = store.transcript_file_checkpoint(
+        &transcript_path,
+        &transcript_file.session_id,
+        &transcript_file.agent_id,
+    )?;
+    let file = File::open(&transcript_file.path)
+        .map_err(|error| format!("{transcript_path} cannot be opened: {error}"))?;
+    let file_length = file
+        .metadata()
+        .map_err(|error| format!("{transcript_path} cannot be measured: {error}"))?
+        .len();
+    let mut reading = FileReading {
+        store,
+        transcript_file,
+        transcript_file_id: checkpoint.transcript_file_id,
+        outcome: FileParseOutcome::default(),
+        request_is_held_by_another_file: HashMap::new(),
+        session_facts: SessionFacts::default(),
+        harness_version: None,
+    };
+    store.begin()?;
+    let read_from_byte = if file_length < checkpoint.bytes_read {
+        None
+    } else {
+        Some(checkpoint.bytes_read)
+    };
+    match reading.read_new_lines(file, read_from_byte) {
+        Ok(()) => {
+            store.commit()?;
+            Ok(reading.outcome)
+        }
+        Err(store_failure) => {
+            store.roll_back();
+            Err(store_failure)
+        }
+    }
+}
+
+impl FileReading<'_> {
+    fn read_new_lines(&mut self, file: File, read_from_byte: Option<u64>) -> Result<(), String> {
+        let transcript_path = self.transcript_file.path.display().to_string();
+        let first_new_byte = match read_from_byte {
+            Some(first_new_byte) => first_new_byte,
+            None => {
+                self.store
+                    .forget_transcript_file_progress(self.transcript_file_id)?;
+                self.outcome.was_read_again_from_its_first_line = true;
+                0
+            }
+        };
+        self.record_session_and_agent()?;
+        let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+        reader
+            .seek(SeekFrom::Start(first_new_byte))
+            .map_err(|error| {
+                format!("{transcript_path} cannot be read from byte {first_new_byte}: {error}")
+            })?;
+        let mut line_byte_offset = first_new_byte;
+        let mut line_with_its_end = Vec::new();
+        loop {
+            line_with_its_end.clear();
+            let line_byte_count = reader
+                .read_until(LINE_END, &mut line_with_its_end)
+                .map_err(|error| {
+                    format!("{transcript_path} cannot be read at byte {line_byte_offset}: {error}")
+                })?;
+            if line_with_its_end.last() != Some(&LINE_END) {
+                break;
+            }
+            let line = &line_with_its_end[..line_with_its_end.len() - 1];
+            if !line.is_empty() {
+                self.read_line(line, line_byte_offset)?;
+                self.outcome.lines_added += 1;
+            }
+            line_byte_offset += line_byte_count as u64;
+        }
+        self.outcome.bytes_added = line_byte_offset - first_new_byte;
+        self.store
+            .apply_session_facts(&self.transcript_file.session_id, &self.session_facts)?;
+        for (record_type, tally) in &self.outcome.record_type_tallies {
+            self.store.add_record_type_count(
+                self.transcript_file_id,
+                record_type,
+                tally.handling.stored_name(),
+                tally.record_count,
+                tally.byte_count,
+            )?;
+        }
+        self.store.advance_transcript_file(&TranscriptFileProgress {
+            transcript_file_id: self.transcript_file_id,
+            bytes_read: line_byte_offset,
+            lines_added: self.outcome.lines_added,
+            unparseable_lines_added: self.outcome.unparseable_lines,
+            harness_version: self.harness_version.as_deref(),
+        })
+    }
+
+    fn record_session_and_agent(&self) -> Result<(), String> {
+        let transcript_file = self.transcript_file;
+        self.store
+            .ensure_session(&transcript_file.session_id, &transcript_file.project_folder)?;
+        let subagent_meta = transcript_file.subagent_meta();
+        self.store.upsert_agent(&AgentRow {
+            agent_id: &transcript_file.agent_id,
+            session_id: &transcript_file.session_id,
+            is_main_thread: transcript_file.is_main_thread,
+            agent_type: subagent_meta.agent_type.as_deref(),
+            description: subagent_meta.description.as_deref(),
+            requested_model: subagent_meta.model.as_deref(),
+            effort: subagent_meta.effort.as_deref(),
+            spawn_depth: subagent_meta.spawn_depth,
+            started_by_tool_call_id: subagent_meta.tool_use_id.as_deref(),
+        })
+    }
+
+    fn read_line(&mut self, line: &[u8], line_byte_offset: u64) -> Result<(), String> {
+        let Ok(head) = serde_json::from_slice::<RecordHead>(line) else {
+            self.outcome.unparseable_lines += 1;
+            return Ok(());
+        };
+        let record_ms = head
+            .timestamp
+            .as_deref()
+            .and_then(unix_milliseconds_from_iso_timestamp);
+        self.note_record_time(record_ms);
+        if head.version.is_some() {
+            self.harness_version = head.version;
+        }
+        if self.session_facts.working_directory.is_none() && self.transcript_file.is_main_thread {
+            self.session_facts.working_directory = head.cwd;
+        }
+        let record_type = head.record_type.as_deref().unwrap_or(RECORD_WITHOUT_A_TYPE);
+        let (counted_as, record_kind) = classify_record(record_type, head.subtype.as_deref());
+        let was_understood = match record_kind {
+            RecordKind::Assistant => {
+                if self.transcript_file.is_main_thread && head.is_sidechain == Some(true) {
+                    self.outcome.sidechain_entries_in_a_main_thread_file += 1;
+                }
+                self.read_assistant_record(line, line_byte_offset, record_ms)?
+            }
+            RecordKind::User => self.read_user_record(line, line_byte_offset, record_ms)?,
+            RecordKind::ApiRequest => self.read_api_request_record(line, record_ms)?,
+            RecordKind::CompactBoundary => self.read_compact_boundary_record(line, record_ms)?,
+            RecordKind::Title => self.read_title_record(line),
+            RecordKind::CostState => self.read_cost_state_record(line),
+            RecordKind::Other(_) => true,
+        };
+        if !was_understood {
+            self.outcome.unparseable_lines += 1;
+        }
+        let handling = match record_kind {
+            RecordKind::Other(handling) => handling,
+            _ => RecordHandling::Read,
+        };
+        let tally = self
+            .outcome
+            .record_type_tallies
+            .entry(counted_as)
+            .or_insert(RecordTypeTally {
+                handling,
+                record_count: 0,
+                byte_count: 0,
+            });
+        tally.record_count += 1;
+        tally.byte_count += line.len() as u64 + 1;
+        Ok(())
+    }
+
+    fn note_record_time(&mut self, record_ms: Option<i64>) {
+        let Some(record_ms) = record_ms else {
+            return;
+        };
+        let facts = &mut self.session_facts;
+        facts.first_record_ms = Some(
+            facts
+                .first_record_ms
+                .map_or(record_ms, |earliest| earliest.min(record_ms)),
+        );
+        facts.last_record_ms = Some(
+            facts
+                .last_record_ms
+                .map_or(record_ms, |latest| latest.max(record_ms)),
+        );
+    }
+
+    fn read_assistant_record(
+        &mut self,
+        line: &[u8],
+        line_byte_offset: u64,
+        record_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let Ok(record) = serde_json::from_slice::<AssistantRecord>(line) else {
+            return Ok(false);
+        };
+        let (Some(entry_ms), Some(message)) = (record_ms, record.message) else {
+            return Ok(false);
+        };
+        if message.model.as_deref() == Some(SYNTHETIC_MODEL_NAME) {
+            self.outcome.synthetic_assistant_entries += 1;
+            return Ok(true);
+        }
+        let Some(message_id) = message.id.as_deref() else {
+            return Ok(false);
+        };
+        if self.request_belongs_to_another_file(message_id)? {
+            return Ok(true);
+        }
+        let usage = message.usage.unwrap_or_default();
+        self.store.upsert_request_entry(&RequestEntryRow {
+            message_id,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            request_ref: record.request_ref.as_deref(),
+            api_request_id: record.request_id.as_deref(),
+            model: message.model.as_deref(),
+            entry_ms,
+            input_tokens: usage.input_tokens.unwrap_or(0),
+            output_tokens: usage.output_tokens.unwrap_or(0),
+            cache_write_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+            cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+            stop_reason: message.stop_reason.as_deref(),
+            transcript_file_id: self.transcript_file_id,
+            entry_byte_offset: line_byte_offset,
+        })?;
+        let Some(content_blocks) = message
+            .content
+            .map(|content| content.get())
+            .filter(|content| content.starts_with('['))
+        else {
+            return Ok(true);
+        };
+        let Ok(content_blocks) = serde_json::from_str::<Vec<ContentBlock>>(content_blocks) else {
+            return Ok(false);
+        };
+        for block in content_blocks {
+            if block.block_type.as_deref() != Some(TOOL_USE_BLOCK) {
+                continue;
+            }
+            let (Some(tool_call_id), Some(tool_name)) =
+                (block.id.as_deref(), block.name.as_deref())
+            else {
+                return Ok(false);
+            };
+            self.store.insert_tool_call(&ToolCallRow {
+                tool_call_id,
+                message_id,
+                session_id: &self.transcript_file.session_id,
+                agent_id: &self.transcript_file.agent_id,
+                tool_name,
+                called_ms: entry_ms,
+                input_json_bytes: block.input.map_or(0, |input| input.get().len()),
+                transcript_file_id: self.transcript_file_id,
+                call_byte_offset: line_byte_offset,
+            })?;
+        }
+        Ok(true)
+    }
+
+    fn request_belongs_to_another_file(&mut self, message_id: &str) -> Result<bool, String> {
+        if let Some(is_held_by_another_file) = self.request_is_held_by_another_file.get(message_id)
+        {
+            return Ok(*is_held_by_another_file);
+        }
+        let holding_file_id = self.store.transcript_file_holding_request(message_id)?;
+        let is_held_by_another_file = holding_file_id
+            .is_some_and(|holding_file_id| holding_file_id != self.transcript_file_id);
+        if is_held_by_another_file {
+            self.outcome.requests_held_by_another_file += 1;
+        }
+        self.request_is_held_by_another_file
+            .insert(message_id.to_owned(), is_held_by_another_file);
+        Ok(is_held_by_another_file)
+    }
+
+    fn read_user_record(
+        &mut self,
+        line: &[u8],
+        line_byte_offset: u64,
+        record_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let Ok(record) = serde_json::from_slice::<UserRecord>(line) else {
+            return Ok(false);
+        };
+        let (Some(record_ms), Some(content)) = (
+            record_ms,
+            record.message.and_then(|message| message.content),
+        ) else {
+            return Ok(false);
+        };
+        let content = content.get();
+        let mut holds_a_tool_result = false;
+        if content.starts_with('[') {
+            let Ok(content_blocks) = serde_json::from_str::<Vec<ContentBlock>>(content) else {
+                return Ok(false);
+            };
+            for block in content_blocks {
+                if block.block_type.as_deref() != Some(TOOL_RESULT_BLOCK) {
+                    continue;
+                }
+                holds_a_tool_result = true;
+                let Some(tool_call_id) = block.tool_use_id.as_deref() else {
+                    return Ok(false);
+                };
+                let was_the_first_result = self.store.record_first_tool_result(&ToolResultRow {
+                    tool_call_id,
+                    returned_ms: record_ms,
+                    result_json_bytes: block.content.map_or(0, |result| result.get().len()),
+                    is_error: block.is_error.unwrap_or(false),
+                    result_byte_offset: line_byte_offset,
+                })?;
+                if !was_the_first_result && !self.store.tool_call_is_known(tool_call_id)? {
+                    self.outcome.tool_results_without_a_call += 1;
+                }
+            }
+        }
+        if holds_a_tool_result {
+            return Ok(true);
+        }
+        let Some(record_uuid) = record.uuid.as_deref() else {
+            return Ok(false);
+        };
+        self.store.insert_prompt(&PromptRow {
+            record_uuid,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            sent_ms: record_ms,
+            is_meta: record.is_meta.unwrap_or(false),
+            is_compact_summary: record.is_compact_summary.unwrap_or(false),
+            content_json_bytes: content.len(),
+            transcript_file_id: self.transcript_file_id,
+            byte_offset: line_byte_offset,
+        })?;
+        Ok(true)
+    }
+
+    fn read_api_request_record(
+        &mut self,
+        line: &[u8],
+        record_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let Ok(record) = serde_json::from_slice::<ApiRequestRecord>(line) else {
+            return Ok(false);
+        };
+        let (Some(started_ms), Some(request_ref)) = (record_ms, record.id.as_deref()) else {
+            return Ok(false);
+        };
+        self.store.insert_request_attempt(&RequestAttemptRow {
+            request_ref,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            started_ms,
+            model: record.params.and_then(|params| params.model).as_deref(),
+        })?;
+        Ok(true)
+    }
+
+    fn read_compact_boundary_record(
+        &mut self,
+        line: &[u8],
+        record_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let Ok(record) = serde_json::from_slice::<CompactBoundaryRecord>(line) else {
+            return Ok(false);
+        };
+        let (Some(at_ms), Some(record_uuid), Some(compact_metadata)) =
+            (record_ms, record.uuid.as_deref(), record.compact_metadata)
+        else {
+            return Ok(false);
+        };
+        self.store.insert_compaction(&CompactionRow {
+            record_uuid,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            at_ms,
+            trigger_kind: compact_metadata.trigger.as_deref(),
+            tokens_before: compact_metadata.pre_tokens,
+            tokens_after: compact_metadata.post_tokens,
+            duration_ms: compact_metadata.duration_ms,
+        })?;
+        Ok(true)
+    }
+
+    fn read_title_record(&mut self, line: &[u8]) -> bool {
+        let Ok(record) = serde_json::from_slice::<TitleRecord>(line) else {
+            return false;
+        };
+        if record.custom_title.is_some() {
+            self.session_facts.custom_title = record.custom_title;
+        }
+        if record.ai_title.is_some() {
+            self.session_facts.generated_title = record.ai_title;
+        }
+        true
+    }
+
+    fn read_cost_state_record(&mut self, line: &[u8]) -> bool {
+        let Ok(record) = serde_json::from_slice::<CostStateRecord>(line) else {
+            return false;
+        };
+        self.session_facts.harness_cost_usd = record.total_cost_usd;
+        self.session_facts.harness_total_duration_ms = record.total_duration_ms;
+        self.session_facts.harness_model_duration_ms = record.total_model_duration_ms;
+        self.session_facts.harness_tool_duration_ms = record.total_tool_duration_ms;
+        true
+    }
+}
+
+fn classify_record(record_type: &str, subtype: Option<&str>) -> (String, RecordKind) {
+    match record_type {
+        "assistant" => (record_type.to_owned(), RecordKind::Assistant),
+        "user" => (record_type.to_owned(), RecordKind::User),
+        "api-request" => (record_type.to_owned(), RecordKind::ApiRequest),
+        "custom-title" | "ai-title" => (record_type.to_owned(), RecordKind::Title),
+        "cost-state" => (record_type.to_owned(), RecordKind::CostState),
+        "system" => {
+            let subtype = subtype.unwrap_or("no-subtype");
+            let counted_as = format!("system/{subtype}");
+            if subtype == "compact_boundary" {
+                (counted_as, RecordKind::CompactBoundary)
+            } else if SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE.contains(&subtype) {
+                (
+                    counted_as,
+                    RecordKind::Other(RecordHandling::SkippedOnPurpose),
+                )
+            } else {
+                (counted_as, RecordKind::Other(RecordHandling::NotRecognised))
+            }
+        }
+        _ if RECORD_TYPES_SKIPPED_ON_PURPOSE.contains(&record_type) => (
+            record_type.to_owned(),
+            RecordKind::Other(RecordHandling::SkippedOnPurpose),
+        ),
+        _ => (
+            record_type.to_owned(),
+            RecordKind::Other(RecordHandling::NotRecognised),
+        ),
+    }
+}

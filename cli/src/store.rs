@@ -1,0 +1,686 @@
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+const STORE_SCHEMA_VERSION: i64 = 1;
+
+const STORE_SCHEMA: &str = "
+CREATE TABLE transcript_file (
+    transcript_file_id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    bytes_read INTEGER NOT NULL DEFAULT 0,
+    lines_read INTEGER NOT NULL DEFAULT 0,
+    unparseable_lines INTEGER NOT NULL DEFAULT 0,
+    harness_version TEXT
+);
+CREATE TABLE session (
+    session_id TEXT PRIMARY KEY,
+    project_folder TEXT NOT NULL,
+    custom_title TEXT,
+    generated_title TEXT,
+    working_directory TEXT,
+    first_record_ms INTEGER,
+    last_record_ms INTEGER,
+    harness_cost_usd REAL,
+    harness_total_duration_ms INTEGER,
+    harness_model_duration_ms INTEGER,
+    harness_tool_duration_ms INTEGER
+);
+CREATE TABLE agent (
+    agent_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    is_main_thread INTEGER NOT NULL,
+    agent_type TEXT,
+    description TEXT,
+    requested_model TEXT,
+    effort TEXT,
+    spawn_depth INTEGER,
+    started_by_tool_call_id TEXT
+);
+CREATE TABLE request_attempt (
+    request_ref TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    model TEXT
+);
+CREATE TABLE request (
+    message_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    request_ref TEXT,
+    api_request_id TEXT,
+    model TEXT,
+    first_entry_ms INTEGER NOT NULL,
+    last_entry_ms INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    stop_reason TEXT,
+    transcript_file_id INTEGER NOT NULL,
+    first_entry_byte_offset INTEGER NOT NULL
+);
+CREATE TABLE tool_call (
+    tool_call_id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    called_ms INTEGER NOT NULL,
+    returned_ms INTEGER,
+    input_json_bytes INTEGER NOT NULL,
+    result_json_bytes INTEGER,
+    is_error INTEGER,
+    transcript_file_id INTEGER NOT NULL,
+    call_byte_offset INTEGER NOT NULL,
+    result_byte_offset INTEGER
+);
+CREATE TABLE prompt (
+    record_uuid TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    sent_ms INTEGER NOT NULL,
+    is_meta INTEGER NOT NULL,
+    is_compact_summary INTEGER NOT NULL,
+    content_json_bytes INTEGER NOT NULL,
+    transcript_file_id INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL
+);
+CREATE TABLE compaction (
+    record_uuid TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    trigger_kind TEXT,
+    tokens_before INTEGER,
+    tokens_after INTEGER,
+    duration_ms INTEGER
+);
+CREATE TABLE record_type_count (
+    transcript_file_id INTEGER NOT NULL,
+    record_type TEXT NOT NULL,
+    handling TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL,
+    PRIMARY KEY (transcript_file_id, record_type)
+);
+CREATE INDEX request_by_agent ON request (agent_id, first_entry_ms);
+CREATE INDEX request_by_session ON request (session_id, first_entry_ms);
+CREATE INDEX tool_call_by_agent ON tool_call (agent_id, called_ms);
+CREATE INDEX tool_call_by_session ON tool_call (session_id, called_ms);
+CREATE INDEX agent_by_session ON agent (session_id);
+";
+
+const COUNTED_TABLES: [&str; 8] = [
+    "transcript_file",
+    "session",
+    "agent",
+    "request_attempt",
+    "request",
+    "tool_call",
+    "prompt",
+    "compaction",
+];
+
+pub struct Store {
+    connection: Connection,
+}
+
+pub struct OpenedStore {
+    pub store: Store,
+    pub was_emptied_for_a_new_schema: bool,
+}
+
+pub struct TranscriptFileCheckpoint {
+    pub transcript_file_id: i64,
+    pub bytes_read: u64,
+}
+
+pub struct AgentRow<'row> {
+    pub agent_id: &'row str,
+    pub session_id: &'row str,
+    pub is_main_thread: bool,
+    pub agent_type: Option<&'row str>,
+    pub description: Option<&'row str>,
+    pub requested_model: Option<&'row str>,
+    pub effort: Option<&'row str>,
+    pub spawn_depth: Option<i64>,
+    pub started_by_tool_call_id: Option<&'row str>,
+}
+
+pub struct RequestAttemptRow<'row> {
+    pub request_ref: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub started_ms: i64,
+    pub model: Option<&'row str>,
+}
+
+pub struct RequestEntryRow<'row> {
+    pub message_id: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub request_ref: Option<&'row str>,
+    pub api_request_id: Option<&'row str>,
+    pub model: Option<&'row str>,
+    pub entry_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub stop_reason: Option<&'row str>,
+    pub transcript_file_id: i64,
+    pub entry_byte_offset: u64,
+}
+
+pub struct ToolCallRow<'row> {
+    pub tool_call_id: &'row str,
+    pub message_id: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub tool_name: &'row str,
+    pub called_ms: i64,
+    pub input_json_bytes: usize,
+    pub transcript_file_id: i64,
+    pub call_byte_offset: u64,
+}
+
+pub struct ToolResultRow<'row> {
+    pub tool_call_id: &'row str,
+    pub returned_ms: i64,
+    pub result_json_bytes: usize,
+    pub is_error: bool,
+    pub result_byte_offset: u64,
+}
+
+pub struct PromptRow<'row> {
+    pub record_uuid: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub sent_ms: i64,
+    pub is_meta: bool,
+    pub is_compact_summary: bool,
+    pub content_json_bytes: usize,
+    pub transcript_file_id: i64,
+    pub byte_offset: u64,
+}
+
+pub struct CompactionRow<'row> {
+    pub record_uuid: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub at_ms: i64,
+    pub trigger_kind: Option<&'row str>,
+    pub tokens_before: Option<i64>,
+    pub tokens_after: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct SessionFacts {
+    pub custom_title: Option<String>,
+    pub generated_title: Option<String>,
+    pub working_directory: Option<String>,
+    pub first_record_ms: Option<i64>,
+    pub last_record_ms: Option<i64>,
+    pub harness_cost_usd: Option<f64>,
+    pub harness_total_duration_ms: Option<i64>,
+    pub harness_model_duration_ms: Option<i64>,
+    pub harness_tool_duration_ms: Option<i64>,
+}
+
+pub struct TranscriptFileProgress<'row> {
+    pub transcript_file_id: i64,
+    pub bytes_read: u64,
+    pub lines_added: u64,
+    pub unparseable_lines_added: u64,
+    pub harness_version: Option<&'row str>,
+}
+
+fn sqlite_integer(count: impl TryInto<i64>) -> i64 {
+    count.try_into().unwrap_or(i64::MAX)
+}
+
+trait StoreStep<T> {
+    fn or_say(self, what_the_store_was_doing: &str) -> Result<T, String>;
+}
+
+impl<T> StoreStep<T> for rusqlite::Result<T> {
+    fn or_say(self, what_the_store_was_doing: &str) -> Result<T, String> {
+        self.map_err(|error| format!("the store failed while {what_the_store_was_doing}: {error}"))
+    }
+}
+
+impl Store {
+    pub fn open(store_path: &Path) -> Result<OpenedStore, String> {
+        if let Some(store_folder) = store_path.parent() {
+            fs::create_dir_all(store_folder).map_err(|error| {
+                format!("{} cannot be created: {error}", store_folder.display())
+            })?;
+        }
+        let connection = Self::connect(store_path)?;
+        let schema_version = Self::schema_version(&connection)?;
+        if schema_version == STORE_SCHEMA_VERSION {
+            return Ok(OpenedStore {
+                store: Store { connection },
+                was_emptied_for_a_new_schema: false,
+            });
+        }
+        let held_an_older_schema = schema_version != 0;
+        let connection = if held_an_older_schema {
+            drop(connection);
+            Self::delete(store_path)?;
+            Self::connect(store_path)?
+        } else {
+            connection
+        };
+        connection
+            .execute_batch(STORE_SCHEMA)
+            .or_say("creating its tables")?;
+        connection
+            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+            .or_say("recording its schema version")?;
+        Ok(OpenedStore {
+            store: Store { connection },
+            was_emptied_for_a_new_schema: held_an_older_schema,
+        })
+    }
+
+    pub fn delete(store_path: &Path) -> Result<(), String> {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file_name = store_path.as_os_str().to_owned();
+            file_name.push(suffix);
+            let file_path = Path::new(&file_name);
+            if file_path.exists() {
+                fs::remove_file(file_path).map_err(|error| {
+                    format!("{} cannot be deleted: {error}", file_path.display())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn connect(store_path: &Path) -> Result<Connection, String> {
+        let connection = Connection::open(store_path)
+            .map_err(|error| format!("{} cannot be opened: {error}", store_path.display()))?;
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .or_say("setting its journal mode")?;
+        Ok(connection)
+    }
+
+    fn schema_version(connection: &Connection) -> Result<i64, String> {
+        connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .or_say("reading its schema version")
+    }
+
+    pub fn begin(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("BEGIN IMMEDIATE")
+            .or_say("starting a transaction")
+    }
+
+    pub fn commit(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("COMMIT")
+            .or_say("committing a transaction")
+    }
+
+    pub fn roll_back(&self) {
+        let _ = self.connection.execute_batch("ROLLBACK");
+    }
+
+    pub fn transcript_file_checkpoint(
+        &self,
+        path: &str,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<TranscriptFileCheckpoint, String> {
+        self.connection
+            .prepare_cached("INSERT INTO transcript_file (path, session_id, agent_id) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO NOTHING")
+            .and_then(|mut statement| statement.execute(params![path, session_id, agent_id]))
+            .or_say("registering a transcript file")?;
+        self.connection
+            .prepare_cached(
+                "SELECT transcript_file_id, bytes_read FROM transcript_file WHERE path = ?1",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(params![path], |row| {
+                    let bytes_read: i64 = row.get(1)?;
+                    Ok(TranscriptFileCheckpoint {
+                        transcript_file_id: row.get(0)?,
+                        bytes_read: bytes_read.unsigned_abs(),
+                    })
+                })
+            })
+            .or_say("reading how far a transcript file was read")
+    }
+
+    pub fn forget_transcript_file_progress(&self, transcript_file_id: i64) -> Result<(), String> {
+        self.connection
+            .execute(
+                "UPDATE transcript_file SET bytes_read = 0, lines_read = 0, unparseable_lines = 0 WHERE transcript_file_id = ?1",
+                params![transcript_file_id],
+            )
+            .or_say("resetting how far a transcript file was read")?;
+        self.connection
+            .execute(
+                "DELETE FROM record_type_count WHERE transcript_file_id = ?1",
+                params![transcript_file_id],
+            )
+            .or_say("clearing a transcript file's record counts")?;
+        Ok(())
+    }
+
+    pub fn advance_transcript_file(&self, progress: &TranscriptFileProgress) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "UPDATE transcript_file SET bytes_read = ?2, lines_read = lines_read + ?3,
+                 unparseable_lines = unparseable_lines + ?4, harness_version = COALESCE(?5, harness_version)
+                 WHERE transcript_file_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    progress.transcript_file_id,
+                    sqlite_integer(progress.bytes_read),
+                    sqlite_integer(progress.lines_added),
+                    sqlite_integer(progress.unparseable_lines_added),
+                    progress.harness_version
+                ])
+            })
+            .or_say("recording how far a transcript file was read")?;
+        Ok(())
+    }
+
+    pub fn add_record_type_count(
+        &self,
+        transcript_file_id: i64,
+        record_type: &str,
+        handling: &str,
+        record_count: u64,
+        byte_count: u64,
+    ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO record_type_count (transcript_file_id, record_type, handling, record_count, byte_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(transcript_file_id, record_type) DO UPDATE SET
+                 handling = excluded.handling,
+                 record_count = record_count + excluded.record_count,
+                 byte_count = byte_count + excluded.byte_count",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    transcript_file_id,
+                    record_type,
+                    handling,
+                    sqlite_integer(record_count),
+                    sqlite_integer(byte_count)
+                ])
+            })
+            .or_say("counting records by type")?;
+        Ok(())
+    }
+
+    pub fn ensure_session(&self, session_id: &str, project_folder: &str) -> Result<(), String> {
+        self.connection
+            .prepare_cached("INSERT INTO session (session_id, project_folder) VALUES (?1, ?2) ON CONFLICT(session_id) DO NOTHING")
+            .and_then(|mut statement| statement.execute(params![session_id, project_folder]))
+            .or_say("registering a session")?;
+        Ok(())
+    }
+
+    pub fn apply_session_facts(
+        &self,
+        session_id: &str,
+        facts: &SessionFacts,
+    ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "UPDATE session SET
+                 custom_title = COALESCE(?2, custom_title),
+                 generated_title = COALESCE(?3, generated_title),
+                 working_directory = COALESCE(working_directory, ?4),
+                 first_record_ms = CASE WHEN ?5 IS NOT NULL AND (first_record_ms IS NULL OR ?5 < first_record_ms) THEN ?5 ELSE first_record_ms END,
+                 last_record_ms = CASE WHEN ?6 IS NOT NULL AND (last_record_ms IS NULL OR ?6 > last_record_ms) THEN ?6 ELSE last_record_ms END,
+                 harness_cost_usd = COALESCE(?7, harness_cost_usd),
+                 harness_total_duration_ms = COALESCE(?8, harness_total_duration_ms),
+                 harness_model_duration_ms = COALESCE(?9, harness_model_duration_ms),
+                 harness_tool_duration_ms = COALESCE(?10, harness_tool_duration_ms)
+                 WHERE session_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    session_id,
+                    facts.custom_title,
+                    facts.generated_title,
+                    facts.working_directory,
+                    facts.first_record_ms,
+                    facts.last_record_ms,
+                    facts.harness_cost_usd,
+                    facts.harness_total_duration_ms,
+                    facts.harness_model_duration_ms,
+                    facts.harness_tool_duration_ms
+                ])
+            })
+            .or_say("recording what a transcript says about its session")?;
+        Ok(())
+    }
+
+    pub fn upsert_agent(&self, agent: &AgentRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO agent (agent_id, session_id, is_main_thread, agent_type, description, requested_model, effort, spawn_depth, started_by_tool_call_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                 agent_type = excluded.agent_type,
+                 description = excluded.description,
+                 requested_model = excluded.requested_model,
+                 effort = excluded.effort,
+                 spawn_depth = excluded.spawn_depth,
+                 started_by_tool_call_id = excluded.started_by_tool_call_id",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    agent.agent_id,
+                    agent.session_id,
+                    agent.is_main_thread,
+                    agent.agent_type,
+                    agent.description,
+                    agent.requested_model,
+                    agent.effort,
+                    agent.spawn_depth,
+                    agent.started_by_tool_call_id
+                ])
+            })
+            .or_say("recording an agent")?;
+        Ok(())
+    }
+
+    pub fn insert_request_attempt(&self, attempt: &RequestAttemptRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO request_attempt (request_ref, session_id, agent_id, started_ms, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(request_ref) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    attempt.request_ref,
+                    attempt.session_id,
+                    attempt.agent_id,
+                    attempt.started_ms,
+                    attempt.model
+                ])
+            })
+            .or_say("recording a request attempt")?;
+        Ok(())
+    }
+
+    pub fn transcript_file_holding_request(&self, message_id: &str) -> Result<Option<i64>, String> {
+        self.connection
+            .prepare_cached("SELECT transcript_file_id FROM request WHERE message_id = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![message_id], |row| row.get(0))
+                    .optional()
+            })
+            .or_say("looking up which transcript file holds a request")
+    }
+
+    pub fn upsert_request_entry(&self, entry: &RequestEntryRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO request (message_id, session_id, agent_id, request_ref, api_request_id, model,
+                 first_entry_ms, last_entry_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+                 stop_reason, transcript_file_id, first_entry_byte_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(message_id) DO UPDATE SET
+                 request_ref = COALESCE(request_ref, excluded.request_ref),
+                 api_request_id = COALESCE(api_request_id, excluded.api_request_id),
+                 model = COALESCE(model, excluded.model),
+                 first_entry_ms = MIN(first_entry_ms, excluded.first_entry_ms),
+                 last_entry_ms = MAX(last_entry_ms, excluded.last_entry_ms),
+                 input_tokens = MAX(input_tokens, excluded.input_tokens),
+                 output_tokens = MAX(output_tokens, excluded.output_tokens),
+                 cache_write_tokens = MAX(cache_write_tokens, excluded.cache_write_tokens),
+                 cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
+                 stop_reason = COALESCE(excluded.stop_reason, stop_reason)",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    entry.message_id,
+                    entry.session_id,
+                    entry.agent_id,
+                    entry.request_ref,
+                    entry.api_request_id,
+                    entry.model,
+                    entry.entry_ms,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.cache_write_tokens,
+                    entry.cache_read_tokens,
+                    entry.stop_reason,
+                    entry.transcript_file_id,
+                    sqlite_integer(entry.entry_byte_offset)
+                ])
+            })
+            .or_say("recording a request")?;
+        Ok(())
+    }
+
+    pub fn insert_tool_call(&self, tool_call: &ToolCallRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO tool_call (tool_call_id, message_id, session_id, agent_id, tool_name, called_ms,
+                 input_json_bytes, transcript_file_id, call_byte_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(tool_call_id) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    tool_call.tool_call_id,
+                    tool_call.message_id,
+                    tool_call.session_id,
+                    tool_call.agent_id,
+                    tool_call.tool_name,
+                    tool_call.called_ms,
+                    sqlite_integer(tool_call.input_json_bytes),
+                    tool_call.transcript_file_id,
+                    sqlite_integer(tool_call.call_byte_offset)
+                ])
+            })
+            .or_say("recording a tool call")?;
+        Ok(())
+    }
+
+    pub fn record_first_tool_result(&self, tool_result: &ToolResultRow) -> Result<bool, String> {
+        let rows_changed = self
+            .connection
+            .prepare_cached(
+                "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5
+                 WHERE tool_call_id = ?1 AND returned_ms IS NULL",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    tool_result.tool_call_id,
+                    tool_result.returned_ms,
+                    sqlite_integer(tool_result.result_json_bytes),
+                    tool_result.is_error,
+                    sqlite_integer(tool_result.result_byte_offset)
+                ])
+            })
+            .or_say("recording a tool result")?;
+        Ok(rows_changed > 0)
+    }
+
+    pub fn tool_call_is_known(&self, tool_call_id: &str) -> Result<bool, String> {
+        self.connection
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM tool_call WHERE tool_call_id = ?1)")
+            .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
+            .or_say("looking up a tool call")
+    }
+
+    pub fn insert_prompt(&self, prompt: &PromptRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO prompt (record_uuid, session_id, agent_id, sent_ms, is_meta, is_compact_summary,
+                 content_json_bytes, transcript_file_id, byte_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(record_uuid) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    prompt.record_uuid,
+                    prompt.session_id,
+                    prompt.agent_id,
+                    prompt.sent_ms,
+                    prompt.is_meta,
+                    prompt.is_compact_summary,
+                    sqlite_integer(prompt.content_json_bytes),
+                    prompt.transcript_file_id,
+                    sqlite_integer(prompt.byte_offset)
+                ])
+            })
+            .or_say("recording a prompt")?;
+        Ok(())
+    }
+
+    pub fn insert_compaction(&self, compaction: &CompactionRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO compaction (record_uuid, session_id, agent_id, at_ms, trigger_kind, tokens_before, tokens_after, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(record_uuid) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    compaction.record_uuid,
+                    compaction.session_id,
+                    compaction.agent_id,
+                    compaction.at_ms,
+                    compaction.trigger_kind,
+                    compaction.tokens_before,
+                    compaction.tokens_after,
+                    compaction.duration_ms
+                ])
+            })
+            .or_say("recording a compaction")?;
+        Ok(())
+    }
+
+    pub fn table_row_counts(&self) -> Result<Vec<(&'static str, u64)>, String> {
+        COUNTED_TABLES
+            .iter()
+            .map(|table_name| {
+                self.connection
+                    .query_row(&format!("SELECT COUNT(*) FROM {table_name}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map(|row_count| (*table_name, row_count.unsigned_abs()))
+                    .or_say("counting its rows")
+            })
+            .collect()
+    }
+}
