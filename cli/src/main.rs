@@ -1,7 +1,10 @@
 mod accounts;
 mod attribution;
 mod board_citations;
+mod board_code;
 mod board_findings;
+mod board_server;
+mod board_tools;
 mod parse;
 mod parse_run;
 mod rereading;
@@ -19,7 +22,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::board_findings::fill_board_from_final_reports;
+use crate::board_code::CodeRoots;
+use crate::board_findings::{fill_board_from_final_reports, Board};
+use crate::board_server::serve_board_tools;
+use crate::board_tools::BoardTools;
 use crate::parse_run::read_new_transcript_lines;
 use crate::serve::Site;
 use crate::store::Store;
@@ -99,6 +105,26 @@ enum BoardCommand {
         #[arg(long, value_name = "FILE", help = "the board file to write")]
         board: PathBuf,
     },
+    #[command(
+        about = "serve the tools an agent reads code with, over MCP on standard input and output: search, outline, read, and findings when a board is named"
+    )]
+    Tools {
+        #[arg(
+            long = "root",
+            value_name = "FOLDER",
+            required = true,
+            help = "a folder of code the tools may read; name it once for each folder"
+        )]
+        roots: Vec<PathBuf>,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "a board file from board fill; without it there is no findings tool"
+        )]
+        board: Option<PathBuf>,
+        #[arg(long, help = "print what was opened and stop, without serving")]
+        describe: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +138,11 @@ fn main() -> ExitCode {
                 finished_before,
                 board,
             } => run_board_fill(&session, &finished_before, &board),
+            BoardCommand::Tools {
+                roots,
+                board,
+                describe,
+            } => run_board_tools(&roots, board.as_deref(), describe),
         },
     };
     match outcome {
@@ -160,6 +191,21 @@ fn run_serve(
         port,
     }
     .serve()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_board_tools(
+    roots: &[PathBuf],
+    board_path: Option<&std::path::Path>,
+    describe: bool,
+) -> Result<ExitCode, String> {
+    let board = board_path.map(Board::read_from).transpose()?;
+    let board_tools = BoardTools::open(CodeRoots::open(roots)?, board);
+    if describe {
+        print_to_standard_output(&format!("{}\n", board_tools.describe_what_was_opened()));
+        return Ok(ExitCode::SUCCESS);
+    }
+    serve_board_tools(&board_tools)?;
     Ok(ExitCode::SUCCESS)
 }
 

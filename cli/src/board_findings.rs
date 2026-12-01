@@ -61,6 +61,13 @@ struct SubagentRun {
 }
 
 impl Board {
+    pub fn read_from(board_path: &Path) -> Result<Board, String> {
+        let board_bytes = fs::read(board_path)
+            .map_err(|error| format!("{} cannot be read: {error}", board_path.display()))?;
+        serde_json::from_slice(&board_bytes)
+            .map_err(|error| format!("{} is not a board: {error}", board_path.display()))
+    }
+
     pub fn write_to(&self, board_path: &Path) -> Result<(), String> {
         let board_bytes = serde_json::to_vec(self)
             .map_err(|error| format!("the board cannot be written: {error}"))?;
