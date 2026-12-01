@@ -2,6 +2,7 @@ mod accounts;
 mod attribution;
 mod parse;
 mod parse_run;
+mod rereading;
 mod serve;
 mod shell_command;
 mod store;

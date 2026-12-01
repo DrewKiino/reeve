@@ -11,6 +11,92 @@ const WORDS_THAT_DECLARE_VARIABLES: [&str; 5] =
 const MOST_VARIABLES_FOLLOWED_TO_A_PROGRAM: usize = 4;
 const SUBSTITUTION_PLACEHOLDER_START: &str = "$(";
 const SUBSTITUTION_PLACEHOLDER_REST: &[u8] = b"(...)";
+const HOME_DIRECTORY_VARIABLE: &str = "HOME";
+const HOME_DIRECTORY_SHORTHAND: &str = "~";
+const PROGRAM_THAT_CHANGES_DIRECTORY: &str = "cd";
+const DEVICE_FOLDER: &str = "/dev/";
+const PROGRAM_THAT_SHOWS_A_FILE_AT_A_REVISION: (&str, &str) = ("git", "show");
+const PROGRAMS_THAT_CHANGE_THE_FILES_THEY_NAME: [&str; 3] = ["tee", "rm", "touch"];
+const PROGRAMS_THAT_CHANGE_THEIR_LAST_ARGUMENT: [&str; 2] = ["cp", "mv"];
+
+struct ProgramThatReadsFiles {
+    program: &'static str,
+    first_argument_is_a_script: bool,
+    flags_that_give_the_script: &'static [&'static str],
+    flags_that_take_a_value: &'static [&'static str],
+    names_folders_too: bool,
+    flag_start_that_changes_the_file: Option<&'static str>,
+}
+
+const FLAGS_OF_A_SEARCH_THAT_TAKE_A_VALUE: &[&str] = &[
+    "-e",
+    "-f",
+    "-A",
+    "-B",
+    "-C",
+    "-m",
+    "-g",
+    "-t",
+    "-T",
+    "--include",
+    "--exclude",
+    "--exclude-dir",
+    "--glob",
+    "--type",
+];
+
+const fn program_that_prints_files(
+    program: &'static str,
+    flags_that_take_a_value: &'static [&'static str],
+) -> ProgramThatReadsFiles {
+    ProgramThatReadsFiles {
+        program,
+        first_argument_is_a_script: false,
+        flags_that_give_the_script: &[],
+        flags_that_take_a_value,
+        names_folders_too: false,
+        flag_start_that_changes_the_file: None,
+    }
+}
+
+const fn program_that_searches_files(program: &'static str) -> ProgramThatReadsFiles {
+    ProgramThatReadsFiles {
+        program,
+        first_argument_is_a_script: true,
+        flags_that_give_the_script: &["-e", "-f"],
+        flags_that_take_a_value: FLAGS_OF_A_SEARCH_THAT_TAKE_A_VALUE,
+        names_folders_too: true,
+        flag_start_that_changes_the_file: None,
+    }
+}
+
+const PROGRAMS_THAT_READ_FILES: [ProgramThatReadsFiles; 11] = [
+    program_that_prints_files("cat", &[]),
+    program_that_prints_files("head", &["-n", "-c"]),
+    program_that_prints_files("tail", &["-n", "-c"]),
+    program_that_prints_files("wc", &[]),
+    program_that_prints_files("nl", &[]),
+    program_that_searches_files("grep"),
+    program_that_searches_files("egrep"),
+    program_that_searches_files("fgrep"),
+    program_that_searches_files("rg"),
+    ProgramThatReadsFiles {
+        program: "sed",
+        first_argument_is_a_script: true,
+        flags_that_give_the_script: &["-e", "-f"],
+        flags_that_take_a_value: &["-e", "-f"],
+        names_folders_too: false,
+        flag_start_that_changes_the_file: Some("-i"),
+    },
+    ProgramThatReadsFiles {
+        program: "awk",
+        first_argument_is_a_script: true,
+        flags_that_give_the_script: &["-f"],
+        flags_that_take_a_value: &["-f", "-F", "-v"],
+        names_folders_too: false,
+        flag_start_that_changes_the_file: None,
+    },
+];
 const SHELL_WORDS_THAT_RUN_NO_PROGRAM: [&str; 34] = [
     "cd", "pushd", "popd", "export", "unset", "set", "source", ".", "true", "false", ":", "local",
     "declare", "typeset", "shopt", "trap", "wait", "alias", "for", "done", "fi", "esac", "case",
@@ -158,22 +244,250 @@ pub struct ProgramRun {
     pub subcommand: Option<String>,
 }
 
-pub fn programs_a_shell_command_runs(shell_command: &str) -> Vec<ProgramRun> {
-    let mut names_defined = NamesTheCommandDefines::default();
-    let mut program_runs: Vec<ProgramRun> = Vec::new();
-    for simple_command in ShellReader::read(shell_command) {
-        let program_run = names_defined.program_run_of(&simple_command.words, 0);
-        if simple_command.reads_a_pipe {
-            continue;
-        }
-        let Some(program_run) = program_run else {
-            continue;
+#[derive(PartialEq, Eq)]
+pub struct FileTouched {
+    pub path: String,
+    pub was_changed: bool,
+}
+
+#[derive(Default)]
+pub struct ShellCommandReading {
+    pub program_runs: Vec<ProgramRun>,
+    pub files_touched: Vec<FileTouched>,
+}
+
+impl ShellCommandReading {
+    fn note_file(&mut self, path: Option<String>, was_changed: bool) {
+        let Some(path) = path else {
+            return;
         };
-        if !program_runs.contains(&program_run) {
-            program_runs.push(program_run);
+        let file_touched = FileTouched { path, was_changed };
+        if !self.files_touched.contains(&file_touched) {
+            self.files_touched.push(file_touched);
         }
     }
-    program_runs
+}
+
+pub fn read_shell_command(
+    shell_command: &str,
+    working_directory: Option<&str>,
+    home_directory: Option<&str>,
+) -> ShellCommandReading {
+    let mut names_defined = NamesTheCommandDefines::default();
+    if let Some(home_directory) = home_directory {
+        names_defined.variables.push((
+            HOME_DIRECTORY_VARIABLE.to_owned(),
+            home_directory.to_owned(),
+        ));
+    }
+    let mut directory = working_directory.map(str::to_owned);
+    let mut reading = ShellCommandReading::default();
+    for simple_command in ShellReader::read(shell_command) {
+        let words = &simple_command.words;
+        for file_written in files_written_by_redirects(words) {
+            let path = names_defined.absolute_path(file_written, directory.as_deref());
+            reading.note_file(path, true);
+        }
+        if let Some(directory_changed_to) = directory_changed_to(words) {
+            directory = names_defined.absolute_path(directory_changed_to, directory.as_deref());
+            continue;
+        }
+        let Some(program_started) = names_defined.program_started_by(words, 0) else {
+            continue;
+        };
+        for file_named in files_named_in_the_arguments(&program_started) {
+            let path = names_defined.absolute_path(file_named.word, directory.as_deref());
+            reading.note_file(path, file_named.is_changed);
+        }
+        let program_run = ProgramRun {
+            program: program_started.program,
+            subcommand: program_started.subcommand,
+        };
+        if !simple_command.reads_a_pipe && !reading.program_runs.contains(&program_run) {
+            reading.program_runs.push(program_run);
+        }
+    }
+    reading
+}
+
+struct ProgramStarted {
+    program: String,
+    subcommand: Option<String>,
+    arguments: Vec<String>,
+}
+
+struct FileNamed<'argument> {
+    word: &'argument str,
+    is_changed: bool,
+}
+
+fn directory_changed_to(words: &[String]) -> Option<&str> {
+    let (first_word, arguments) = words.split_first()?;
+    if first_word != PROGRAM_THAT_CHANGES_DIRECTORY {
+        return None;
+    }
+    Some(
+        arguments
+            .iter()
+            .map(String::as_str)
+            .find(|argument| !argument.starts_with('-'))
+            .unwrap_or(HOME_DIRECTORY_SHORTHAND),
+    )
+}
+
+fn files_written_by_redirects(words: &[String]) -> Vec<&str> {
+    let mut files_written: Vec<&str> = Vec::new();
+    for (word_position, word) in words.iter().enumerate() {
+        let after_the_file_descriptor = word
+            .trim_start_matches(|character: char| character.is_ascii_digit() || character == '&');
+        if !after_the_file_descriptor.starts_with('>') {
+            continue;
+        }
+        let written_in_the_word = after_the_file_descriptor.trim_start_matches(['>', '|']);
+        if written_in_the_word.starts_with('&') {
+            continue;
+        }
+        let file_written = if written_in_the_word.is_empty() {
+            words.get(word_position + 1).map(String::as_str)
+        } else {
+            Some(written_in_the_word)
+        };
+        if let Some(file_written) =
+            file_written.filter(|file_written| !file_written.starts_with(DEVICE_FOLDER))
+        {
+            files_written.push(file_written);
+        }
+    }
+    files_written
+}
+
+fn arguments_that_are_not_redirects(arguments: &[String]) -> Vec<&str> {
+    let mut kept_arguments: Vec<&str> = Vec::new();
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        match target_written_in_a_redirect(argument) {
+            Some("") => {
+                arguments.next();
+            }
+            Some(_) => {}
+            None => kept_arguments.push(argument),
+        }
+    }
+    kept_arguments
+}
+
+fn files_named_in_the_arguments(program_started: &ProgramStarted) -> Vec<FileNamed<'_>> {
+    let program = program_started.program.as_str();
+    let arguments = arguments_that_are_not_redirects(&program_started.arguments);
+    if program == PROGRAM_THAT_SHOWS_A_FILE_AT_A_REVISION.0
+        && program_started.subcommand.as_deref() == Some(PROGRAM_THAT_SHOWS_A_FILE_AT_A_REVISION.1)
+    {
+        return arguments
+            .iter()
+            .filter(|argument| !argument.starts_with('-'))
+            .filter_map(|argument| argument.split_once(':'))
+            .map(|(_, path_in_the_repository)| FileNamed {
+                word: path_in_the_repository,
+                is_changed: false,
+            })
+            .collect();
+    }
+    if PROGRAMS_THAT_CHANGE_THE_FILES_THEY_NAME.contains(&program) {
+        return words_that_are_not_flags(&arguments)
+            .map(|word| FileNamed {
+                word,
+                is_changed: true,
+            })
+            .collect();
+    }
+    if PROGRAMS_THAT_CHANGE_THEIR_LAST_ARGUMENT.contains(&program) {
+        return words_that_are_not_flags(&arguments)
+            .last()
+            .map(|word| FileNamed {
+                word,
+                is_changed: true,
+            })
+            .into_iter()
+            .collect();
+    }
+    let Some(reading_program) = PROGRAMS_THAT_READ_FILES
+        .iter()
+        .find(|reading_program| reading_program.program == program)
+    else {
+        return Vec::new();
+    };
+    let is_changed = reading_program
+        .flag_start_that_changes_the_file
+        .is_some_and(|flag_start| {
+            arguments
+                .iter()
+                .any(|argument| argument.starts_with(flag_start))
+        });
+    let script_is_given_by_a_flag = arguments.iter().any(|argument| {
+        reading_program
+            .flags_that_give_the_script
+            .contains(argument)
+    });
+    let mut script_is_still_to_come =
+        reading_program.first_argument_is_a_script && !script_is_given_by_a_flag;
+    let mut files_named: Vec<FileNamed> = Vec::new();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        if reading_program.flags_that_take_a_value.contains(&argument) {
+            arguments.next();
+            continue;
+        }
+        if argument.is_empty() || argument.starts_with('-') || argument.starts_with('+') {
+            continue;
+        }
+        if script_is_still_to_come {
+            script_is_still_to_come = false;
+            continue;
+        }
+        if reading_program.names_folders_too && !looks_like_a_file_name(argument) {
+            continue;
+        }
+        files_named.push(FileNamed {
+            word: argument,
+            is_changed,
+        });
+    }
+    files_named
+}
+
+fn words_that_are_not_flags<'arguments, 'argument>(
+    arguments: &'arguments [&'argument str],
+) -> impl Iterator<Item = &'argument str> + use<'arguments, 'argument> {
+    arguments
+        .iter()
+        .copied()
+        .filter(|argument| !argument.is_empty() && !argument.starts_with('-'))
+}
+
+fn looks_like_a_file_name(path: &str) -> bool {
+    last_path_part(path)
+        .char_indices()
+        .any(|(character_position, character)| character == '.' && character_position > 0)
+}
+
+fn names_one_file(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['$', '*', '?', '[', ']', '{', '}', '`', '\n'])
+        && !path.chars().all(|character| character.is_ascii_digit())
+}
+
+fn without_dot_parts(absolute_path: &str) -> String {
+    let mut kept_parts: Vec<&str> = Vec::new();
+    for part in absolute_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                kept_parts.pop();
+            }
+            _ => kept_parts.push(part),
+        }
+    }
+    format!("/{}", kept_parts.join("/"))
 }
 
 #[derive(Default)]
@@ -183,11 +497,77 @@ struct NamesTheCommandDefines {
 }
 
 impl NamesTheCommandDefines {
-    fn program_run_of(
+    fn absolute_path(&self, word: &str, directory: Option<&str>) -> Option<String> {
+        let mut path = word.to_owned();
+        for _ in 0..MOST_VARIABLES_FOLLOWED_TO_A_PROGRAM {
+            let with_variables_filled_in = self.with_variables_filled_in(&path);
+            if with_variables_filled_in == path {
+                break;
+            }
+            path = with_variables_filled_in;
+        }
+        if let Some(below_home) = path.strip_prefix(HOME_DIRECTORY_SHORTHAND) {
+            if below_home.is_empty() || below_home.starts_with('/') {
+                path = format!("{}{below_home}", self.value_of(HOME_DIRECTORY_VARIABLE)?);
+            }
+        }
+        if !names_one_file(&path) {
+            return None;
+        }
+        if path.starts_with('/') {
+            return Some(without_dot_parts(&path));
+        }
+        Some(without_dot_parts(&format!("{}/{path}", directory?)))
+    }
+
+    fn value_of(&self, variable_name: &str) -> Option<&str> {
+        self.variables
+            .iter()
+            .rev()
+            .find(|(name, _)| name == variable_name)
+            .map(|(_, value)| value.as_str())
+            .filter(|value| {
+                !value.trim().is_empty() && !value.starts_with(SUBSTITUTION_PLACEHOLDER_START)
+            })
+    }
+
+    fn with_variables_filled_in(&self, word: &str) -> String {
+        let mut filled_in = String::with_capacity(word.len());
+        let mut rest = word;
+        while let Some(dollar_position) = rest.find('$') {
+            filled_in.push_str(&rest[..dollar_position]);
+            let after_the_dollar = &rest[dollar_position + 1..];
+            let is_in_braces = after_the_dollar.starts_with('{');
+            let name_start = usize::from(is_in_braces);
+            let name_length = after_the_dollar[name_start..]
+                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .unwrap_or(after_the_dollar.len() - name_start);
+            let variable_name = &after_the_dollar[name_start..name_start + name_length];
+            let name_end = name_start + name_length;
+            let closes_its_braces = !is_in_braces || after_the_dollar[name_end..].starts_with('}');
+            match self
+                .value_of(variable_name)
+                .filter(|_| closes_its_braces && !variable_name.is_empty())
+            {
+                Some(variable_value) => {
+                    filled_in.push_str(variable_value);
+                    rest = &after_the_dollar[name_end + usize::from(is_in_braces)..];
+                }
+                None => {
+                    filled_in.push('$');
+                    rest = after_the_dollar;
+                }
+            }
+        }
+        filled_in.push_str(rest);
+        filled_in
+    }
+
+    fn program_started_by(
         &mut self,
         words: &[String],
         variables_followed: usize,
-    ) -> Option<ProgramRun> {
+    ) -> Option<ProgramStarted> {
         let first_word = words.first()?.as_str();
         if first_word == WORD_THAT_DEFINES_A_FUNCTION {
             if let Some(function_name) = words.get(1) {
@@ -251,16 +631,17 @@ impl NamesTheCommandDefines {
                     .map(str::to_owned)
                     .collect();
                 words_with_the_value.extend_from_slice(arguments);
-                return self.program_run_of(&words_with_the_value, variables_followed + 1);
+                return self.program_started_by(&words_with_the_value, variables_followed + 1);
             }
         }
         let program = last_path_part(program_word);
         if program.is_empty() {
             return None;
         }
-        Some(ProgramRun {
+        Some(ProgramStarted {
             program: program.to_owned(),
             subcommand: subcommand_of(program, arguments),
+            arguments: arguments.to_vec(),
         })
     }
 
@@ -269,14 +650,7 @@ impl NamesTheCommandDefines {
             .strip_prefix('$')?
             .trim_start_matches('{')
             .trim_end_matches('}');
-        self.variables
-            .iter()
-            .rev()
-            .find(|(name, _)| name == variable_name)
-            .map(|(_, value)| value.clone())
-            .filter(|value| {
-                !value.trim().is_empty() && !value.starts_with(SUBSTITUTION_PLACEHOLDER_START)
-            })
+        self.value_of(variable_name).map(str::to_owned)
     }
 }
 

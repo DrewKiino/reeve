@@ -4,16 +4,17 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use serde_json::value::RawValue;
 
-use crate::shell_command::programs_a_shell_command_runs;
+use crate::shell_command::{read_shell_command, FileTouched};
 use crate::store::{
-    AgentRow, AttachmentRow, BashProgramRow, CompactionRow, PromptRow, RequestAttemptRow,
-    RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow, TranscriptFileProgress,
+    AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow, PromptRow,
+    RequestAttemptRow, RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow,
+    TranscriptFileProgress,
 };
 use crate::timestamp::unix_milliseconds_from_iso_timestamp;
 use crate::transcript_files::TranscriptFile;
 use crate::transcript_records::{
-    ApiRequestRecord, AssistantRecord, AttachmentRecord, BashInput, CompactBoundaryRecord,
-    ContentBlock, CostStateRecord, RecordHead, TitleRecord, UserRecord,
+    ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord, ContentBlock,
+    CostStateRecord, RecordHead, TitleRecord, ToolInput, UserRecord,
 };
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
@@ -22,6 +23,10 @@ const SYNTHETIC_MODEL_NAME: &str = "<synthetic>";
 const RECORD_WITHOUT_A_TYPE: &str = "no-type";
 const TOOL_USE_BLOCK: &str = "tool_use";
 const BASH_TOOL_NAME: &str = "Bash";
+const TOOL_THAT_READS_A_FILE: &str = "Read";
+const TOOLS_THAT_CHANGE_THE_FILE_THEY_NAME: [&str; 4] =
+    ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+const HOME_DIRECTORY_VARIABLE: &str = "HOME";
 const TOOL_RESULT_BLOCK: &str = "tool_result";
 const TEXT_BLOCK: &str = "text";
 const THINKING_BLOCK: &str = "thinking";
@@ -115,6 +120,8 @@ struct FileReading<'reading> {
     request_is_held_by_another_file: HashMap<String, bool>,
     session_facts: SessionFacts,
     harness_version: Option<String>,
+    working_directory: Option<String>,
+    home_directory: Option<String>,
 }
 
 pub fn parse_transcript_file(
@@ -141,6 +148,8 @@ pub fn parse_transcript_file(
         request_is_held_by_another_file: HashMap::new(),
         session_facts: SessionFacts::default(),
         harness_version: None,
+        working_directory: None,
+        home_directory: std::env::var(HOME_DIRECTORY_VARIABLE).ok(),
     };
     store.begin()?;
     let read_from_byte = if file_length < checkpoint.bytes_read {
@@ -250,8 +259,12 @@ impl FileReading<'_> {
         if head.version.is_some() {
             self.harness_version = head.version;
         }
-        if self.session_facts.working_directory.is_none() && self.transcript_file.is_main_thread {
-            self.session_facts.working_directory = head.cwd;
+        if let Some(working_directory) = head.cwd {
+            if self.session_facts.working_directory.is_none() && self.transcript_file.is_main_thread
+            {
+                self.session_facts.working_directory = Some(working_directory.clone());
+            }
+            self.working_directory = Some(working_directory);
         }
         let record_type = head.record_type.as_deref().unwrap_or(RECORD_WITHOUT_A_TYPE);
         let (counted_as, record_kind) = classify_record(record_type, head.subtype.as_deref());
@@ -399,34 +412,65 @@ impl FileReading<'_> {
                 transcript_file_id: self.transcript_file_id,
                 call_byte_offset: line_byte_offset,
             })?;
-            if tool_name == BASH_TOOL_NAME {
-                self.record_programs_a_bash_call_ran(tool_call_id, block.input)?;
-            }
+            self.record_what_a_tool_call_touched(tool_call_id, tool_name, block.input)?;
         }
         Ok(true)
     }
 
-    fn record_programs_a_bash_call_ran(
+    fn record_what_a_tool_call_touched(
         &self,
         tool_call_id: &str,
-        bash_input: Option<&RawValue>,
+        tool_name: &str,
+        tool_input: Option<&RawValue>,
     ) -> Result<(), String> {
-        let Some(shell_command) = bash_input
-            .and_then(|bash_input| serde_json::from_str::<BashInput>(bash_input.get()).ok())
-            .and_then(|bash_input| bash_input.command)
+        let changes_the_file_it_names = TOOLS_THAT_CHANGE_THE_FILE_THEY_NAME.contains(&tool_name);
+        let names_a_file = changes_the_file_it_names || tool_name == TOOL_THAT_READS_A_FILE;
+        if tool_name != BASH_TOOL_NAME && !names_a_file {
+            return Ok(());
+        }
+        let Some(tool_input) = tool_input
+            .and_then(|tool_input| serde_json::from_str::<ToolInput>(tool_input.get()).ok())
         else {
             return Ok(());
         };
-        for (position, program_run) in programs_a_shell_command_runs(&shell_command)
-            .iter()
-            .enumerate()
-        {
-            self.store.insert_bash_program(&BashProgramRow {
+        let files_touched = if names_a_file {
+            tool_input
+                .file_path
+                .or(tool_input.notebook_path)
+                .map(|path| FileTouched {
+                    path,
+                    was_changed: changes_the_file_it_names,
+                })
+                .into_iter()
+                .collect()
+        } else {
+            let Some(shell_command) = tool_input.command else {
+                return Ok(());
+            };
+            let shell_command_reading = read_shell_command(
+                &shell_command,
+                self.working_directory.as_deref(),
+                self.home_directory.as_deref(),
+            );
+            for (position, program_run) in shell_command_reading.program_runs.iter().enumerate() {
+                self.store.insert_bash_program(&BashProgramRow {
+                    tool_call_id,
+                    position,
+                    session_id: &self.transcript_file.session_id,
+                    program: &program_run.program,
+                    subcommand: program_run.subcommand.as_deref(),
+                })?;
+            }
+            shell_command_reading.files_touched
+        };
+        for (position, file_touched) in files_touched.iter().enumerate() {
+            self.store.insert_file_touch(&FileTouchRow {
                 tool_call_id,
                 position,
                 session_id: &self.transcript_file.session_id,
-                program: &program_run.program,
-                subcommand: program_run.subcommand.as_deref(),
+                agent_id: &self.transcript_file.agent_id,
+                path: &file_touched.path,
+                was_changed: file_touched.was_changed,
             })?;
         }
         Ok(())

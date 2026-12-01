@@ -23,7 +23,7 @@ target/release/reeve serve
 
 `reeve serve` reads the new transcript lines, then shows the accounts as a website at `http://127.0.0.1:7333`. It answers only this machine. `--port` picks another port.
 
-The first page lists every session with its requests, tokens and cost at API prices. A session's page shows where the tokens went, which agent spent what, how large the main thread's context was at each request, tokens per day, where the time went, and every tool it called. The button in the header reads whatever the transcripts have gained since the page loaded.
+The first page lists every session with its requests, tokens and cost at API prices. A session's page shows where the tokens went, what was read and how much of it had been read before, which agent spent what, how large the main thread's context was at each request, tokens per day, where the time went, and every tool it called. The button in the header reads whatever the transcripts have gained since the page loaded.
 
 ## Where the tokens went
 
@@ -37,6 +37,14 @@ Bash is broken down by the programs its calls ran. Reeve reads each Bash command
 
 The accounts are in tokens, split by input, cache write and cache read. The transcripts carry no prices.
 
+## What had been read before
+
+Reeve compares the text of every tool result with everything read or written earlier in the same session, in time order across all its agents. Text that matches had been seen before, in one of four ways: another agent had read it, this agent had read it before a compaction removed it, it was still in this agent's context, or another agent wrote it during the session with Edit or Write.
+
+Text matches by passage: a line together with the line before it, with line numbers and surrounding spaces removed. Matching single lines gives a slightly higher figure, and the page shows both. A result's tokens are split by the share of its text in each group.
+
+Reeve also records the files each call read or changed: the path given to Read, Edit and Write, and the paths in Bash commands that print or search files, write through a redirect, or run `sed -i`, `cp`, `mv`, `rm`, `tee` or `touch`. Two limits follow from that. A change made by a script the agent ran is not seen. The same file in two checkouts is two paths.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
@@ -49,6 +57,8 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `request` | request the model answered, with its token counts |
 | `tool_call` | tool call, with when it was called, when its result came back, and the request that first read the result |
 | `bash_program` | program a Bash call ran, with its subcommand |
+| `file_touch` | file a tool call read or changed |
+| `result_reread` | tool result, with how much of its text had been seen before and where |
 | `prompt` | message sent to an agent that is not a tool result |
 | `attachment` | thing the harness attached to a context |
 | `compaction` | compaction, with the tokens before and after |

@@ -82,8 +82,27 @@ pub struct ContentBlock<'line> {
 }
 
 #[derive(Deserialize)]
-pub struct BashInput {
+pub struct ToolInput {
     pub command: Option<String>,
+    pub file_path: Option<String>,
+    pub notebook_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TextPart {
+    pub text: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WrittenInput {
+    pub content: Option<String>,
+    pub new_string: Option<String>,
+    pub edits: Option<Vec<EditWritten>>,
+}
+
+#[derive(Deserialize)]
+pub struct EditWritten {
+    pub new_string: Option<String>,
 }
 
 #[derive(Deserialize)]

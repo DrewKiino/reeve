@@ -9,6 +9,51 @@ use crate::transcript_text::what_a_tool_call_did;
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
 const MILLISECONDS_PER_HOUR: i64 = 3_600_000;
 const BASH_CALL_THAT_RAN_NO_PROGRAM: &str = "no program";
+const MOST_AGENTS_COUNTED_APART: i64 = 10;
+const COSTLIEST_FILES_LISTED: i64 = 30;
+const SHARE_OF_A_RESULT_STILL_IN_CONTEXT: &str =
+    "COALESCE(reread.passage_bytes_still_in_context, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
+const SHARE_OF_A_RESULT_FROM_AN_EARLIER_CONTEXT: &str =
+    "COALESCE(reread.passage_bytes_from_an_earlier_context, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
+const SHARE_OF_A_RESULT_ANOTHER_AGENT_READ: &str =
+    "COALESCE(reread.passage_bytes_another_agent_read, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
+const SHARE_OF_A_RESULT_ANOTHER_AGENT_WROTE: &str =
+    "COALESCE(reread.passage_bytes_another_agent_wrote, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
+const SHARE_OF_A_RESULT_WHOSE_LINES_WERE_SEEN_BEFORE: &str =
+    "(COALESCE(reread.line_bytes_still_in_context, 0) + COALESCE(reread.line_bytes_from_an_earlier_context, 0)
+      + COALESCE(reread.line_bytes_another_agent_read, 0) + COALESCE(reread.line_bytes_another_agent_wrote, 0))
+     * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
+const FILE_WITH_ITS_READS: &str = "file_read AS (
+    SELECT read.path,
+           COUNT(DISTINCT read.agent_id) AS agents_that_read_it,
+           COUNT(*) AS reads,
+           SUM(COALESCE(piece.carried_tokens, 0) / read.files_read_by_the_call) AS result_tokens,
+           SUM(COALESCE(piece.carried_tokens, 0) / read.files_read_by_the_call
+               * COALESCE(reread.passage_bytes_another_agent_read, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)) AS passage_tokens_another_agent_read,
+           SUM(COALESCE(piece.carried_tokens, 0) / read.files_read_by_the_call
+               * COALESCE(reread.passage_bytes_another_agent_wrote, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)) AS passage_tokens_another_agent_wrote
+    FROM (
+        SELECT touch.path, touch.agent_id, touch.tool_call_id,
+               (SELECT COUNT(*) FROM file_touch AS beside
+                WHERE beside.tool_call_id = touch.tool_call_id AND beside.was_changed = 0) AS files_read_by_the_call
+        FROM file_touch AS touch
+        WHERE touch.session_id = ?1 AND touch.was_changed = 0
+    ) AS read
+    LEFT JOIN context_piece AS piece ON piece.tool_call_id = read.tool_call_id AND piece.kind = 'tool result'
+    LEFT JOIN result_reread AS reread ON reread.tool_call_id = read.tool_call_id
+    GROUP BY read.path
+)";
+
+fn sums_of_what_results_read_again() -> String {
+    format!(
+        "SUM(piece.carried_tokens) AS result_tokens,
+         SUM(piece.carried_tokens * {SHARE_OF_A_RESULT_STILL_IN_CONTEXT}) AS passage_tokens_still_in_context,
+         SUM(piece.carried_tokens * {SHARE_OF_A_RESULT_FROM_AN_EARLIER_CONTEXT}) AS passage_tokens_from_an_earlier_context,
+         SUM(piece.carried_tokens * {SHARE_OF_A_RESULT_ANOTHER_AGENT_READ}) AS passage_tokens_another_agent_read,
+         SUM(piece.carried_tokens * {SHARE_OF_A_RESULT_ANOTHER_AGENT_WROTE}) AS passage_tokens_another_agent_wrote,
+         SUM(piece.carried_tokens * {SHARE_OF_A_RESULT_WHOSE_LINES_WERE_SEEN_BEFORE}) AS line_tokens_seen_before"
+    )
+}
 
 pub struct Accounts {
     connection: Connection,
@@ -304,10 +349,91 @@ impl Accounts {
             "tokens_by_kind": tokens_by_kind,
             "tokens_by_tool": tokens_by_tool,
             "bash_by_command": bash_by_command,
+            "what_was_read": self.what_was_read(session_id)?,
             "attachments": attachments,
             "costliest_tool_calls": costliest_tool_calls,
             "attribution_check": attribution_check,
         })))
+    }
+
+    fn what_was_read(&self, session_id: &str) -> Result<Value, String> {
+        let sums_of_what_results_read_again = sums_of_what_results_read_again();
+        let by_tool = self.rows(
+            &format!(
+                "SELECT CASE
+                            WHEN piece.tool_name = 'Read' THEN 'Read'
+                            WHEN piece.tool_name = 'Bash' AND EXISTS (
+                                SELECT 1 FROM file_touch
+                                WHERE file_touch.tool_call_id = piece.tool_call_id AND file_touch.was_changed = 0
+                            ) THEN 'Bash, reading a named file'
+                            WHEN piece.tool_name IN ('Grep', 'Glob') THEN 'Grep and Glob'
+                            WHEN piece.tool_name = 'Bash' THEN 'Bash, everything else'
+                            ELSE 'Every other tool'
+                        END AS read_through,
+                        COUNT(*) AS results,
+                        {sums_of_what_results_read_again}
+                 FROM context_piece AS piece
+                 LEFT JOIN result_reread AS reread ON reread.tool_call_id = piece.tool_call_id
+                 WHERE piece.session_id = ?1 AND piece.kind = 'tool result' AND piece.tool_call_id IS NOT NULL
+                 GROUP BY read_through
+                 ORDER BY result_tokens DESC"
+            ),
+            params![session_id],
+        )?;
+        let by_whether_the_agent_changed_the_file = self.rows(
+            &format!(
+                "SELECT read_call.agent_changed_a_file_it_read,
+                        COUNT(*) AS results,
+                        {sums_of_what_results_read_again}
+                 FROM (
+                    SELECT touch.tool_call_id,
+                           MAX(EXISTS (
+                               SELECT 1 FROM file_touch AS change
+                               WHERE change.session_id = ?1 AND change.path = touch.path
+                                 AND change.agent_id = touch.agent_id AND change.was_changed = 1
+                           )) AS agent_changed_a_file_it_read
+                    FROM file_touch AS touch
+                    WHERE touch.session_id = ?1 AND touch.was_changed = 0
+                    GROUP BY touch.tool_call_id
+                 ) AS read_call
+                 JOIN context_piece AS piece ON piece.tool_call_id = read_call.tool_call_id AND piece.kind = 'tool result'
+                 LEFT JOIN result_reread AS reread ON reread.tool_call_id = piece.tool_call_id
+                 GROUP BY read_call.agent_changed_a_file_it_read
+                 ORDER BY result_tokens DESC"
+            ),
+            params![session_id],
+        )?;
+        let files_by_agents_that_read_them = self.rows(
+            &format!(
+                "WITH {FILE_WITH_ITS_READS}
+                 SELECT MIN(agents_that_read_it, {MOST_AGENTS_COUNTED_APART}) AS agents_that_read_it,
+                        COUNT(*) AS files, SUM(reads) AS reads, SUM(result_tokens) AS result_tokens,
+                        SUM(passage_tokens_another_agent_read) AS passage_tokens_another_agent_read,
+                        SUM(passage_tokens_another_agent_wrote) AS passage_tokens_another_agent_wrote
+                 FROM file_read
+                 GROUP BY MIN(agents_that_read_it, {MOST_AGENTS_COUNTED_APART})
+                 ORDER BY 1"
+            ),
+            params![session_id],
+        )?;
+        let costliest_files = self.rows(
+            &format!(
+                "WITH {FILE_WITH_ITS_READS}
+                 SELECT file_read.*,
+                        (SELECT COUNT(*) FROM file_touch
+                         WHERE file_touch.session_id = ?1 AND file_touch.path = file_read.path
+                           AND file_touch.was_changed = 1) AS changes
+                 FROM file_read
+                 ORDER BY result_tokens DESC LIMIT {COSTLIEST_FILES_LISTED}"
+            ),
+            params![session_id],
+        )?;
+        Ok(json!({
+            "by_tool": by_tool,
+            "by_whether_the_agent_changed_the_file": by_whether_the_agent_changed_the_file,
+            "files_by_agents_that_read_them": files_by_agents_that_read_them,
+            "costliest_files": costliest_files,
+        }))
     }
 
     fn rows(&self, query: &str, query_params: impl Params) -> Result<Vec<Value>, String> {

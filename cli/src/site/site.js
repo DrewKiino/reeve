@@ -580,6 +580,119 @@ function bashByCommandTable(bashByCommand, sessionTokens, showsEveryProgram) {
     ${programs.length > shownPrograms.length ? showAllButton('bash programs', programs.length, 'programs') : ''}`;
 }
 
+function tokensWithShare(tokens, whole) {
+  return `<td class="number">${escapeHtml(formatCompactNumber(tokens))}<div class="row-detail">${escapeHtml(formatShare(tokens, whole))}</div></td>`;
+}
+
+function readBeforeCells(reads) {
+  const seenBefore =
+    reads.passage_tokens_another_agent_read +
+    reads.passage_tokens_another_agent_wrote +
+    reads.passage_tokens_from_an_earlier_context +
+    reads.passage_tokens_still_in_context;
+  return `<td class="number">${escapeHtml(formatCompactNumber(reads.result_tokens))}</td>
+    ${tokensWithShare(reads.passage_tokens_another_agent_read, reads.result_tokens)}
+    ${tokensWithShare(reads.passage_tokens_from_an_earlier_context, reads.result_tokens)}
+    ${tokensWithShare(reads.passage_tokens_still_in_context, reads.result_tokens)}
+    ${tokensWithShare(reads.passage_tokens_another_agent_wrote, reads.result_tokens)}
+    ${tokensWithShare(Math.max(0, reads.result_tokens - seenBefore), reads.result_tokens)}`;
+}
+
+const READ_BEFORE_HEADINGS = `<th class="number">Result tokens</th>
+  <th class="number">Another agent had read it</th>
+  <th class="number">This agent had, before a compaction</th>
+  <th class="number">Still in this agent's context</th>
+  <th class="number">Another agent wrote it this session</th>
+  <th class="number">New text</th>`;
+
+function readBeforeTable(firstHeading, rows, nameOf) {
+  const tableRows = rows
+    .map(
+      (row) => `<tr>
+        <td><div class="row-name">${escapeHtml(nameOf(row))}</div></td>
+        <td class="number">${escapeHtml(formatWholeNumber(row.results))}</td>
+        ${readBeforeCells(row)}
+      </tr>`,
+    )
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr><th>${escapeHtml(firstHeading)}</th><th class="number">Results</th>${READ_BEFORE_HEADINGS}</tr></thead>
+      <tbody>${tableRows}</tbody>
+    </table></div>`;
+}
+
+function filesByAgentsTable(filesByAgents) {
+  const mostAgentsCountedApart = Math.max(...filesByAgents.map((files) => files.agents_that_read_it));
+  const tableRows = filesByAgents
+    .map((files) => {
+      const agents = files.agents_that_read_it === mostAgentsCountedApart && filesByAgents.length > 1 ? `${formatWholeNumber(files.agents_that_read_it)} or more` : formatWholeNumber(files.agents_that_read_it);
+      return `<tr>
+        <td>${escapeHtml(agents)}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(files.files))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(files.reads))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(files.result_tokens))}</td>
+        ${tokensWithShare(files.passage_tokens_another_agent_read, files.result_tokens)}
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Agents that read the file</th><th class="number">Files</th><th class="number">Reads</th>
+        <th class="number">Result tokens</th><th class="number">Another agent had read it</th>
+      </tr></thead>
+      <tbody>${tableRows}</tbody>
+    </table></div>`;
+}
+
+function costliestFilesTable(costliestFiles, showsEveryFile) {
+  const shownFiles = showsEveryFile ? costliestFiles : costliestFiles.slice(0, 10);
+  const tableRows = shownFiles
+    .map((file) => {
+      const pathParts = file.path.split('/');
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(pathParts.at(-1))}</div><div class="row-detail">${escapeHtml(pathParts.slice(0, -1).join('/'))}</div></td>
+        <td class="number">${escapeHtml(formatWholeNumber(file.agents_that_read_it))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(file.reads))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(file.changes))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(file.result_tokens))}</td>
+        ${tokensWithShare(file.passage_tokens_another_agent_read, file.result_tokens)}
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>File</th><th class="number">Agents that read it</th><th class="number">Reads</th><th class="number">Changes</th>
+        <th class="number">Result tokens</th><th class="number">Another agent had read it</th>
+      </tr></thead>
+      <tbody>${tableRows}</tbody>
+    </table></div>
+    ${costliestFiles.length > shownFiles.length ? showAllButton('costliest files', costliestFiles.length, 'files') : ''}`;
+}
+
+function whatWasRead(whatWasReadAccount, view) {
+  const {
+    by_tool: byTool,
+    by_whether_the_agent_changed_the_file: byWhetherTheAgentChangedTheFile,
+    files_by_agents_that_read_them: filesByAgents,
+    costliest_files: costliestFiles,
+  } = whatWasReadAccount;
+  if (byTool.length === 0) {
+    return '<p class="page-note">No tool results in this session to compare.</p>';
+  }
+  const linesSeenBefore = byTool.reduce((sum, reads) => sum + reads.line_tokens_seen_before, 0);
+  const resultTokens = byTool.reduce((sum, reads) => sum + reads.result_tokens, 0);
+  return `${readBeforeTable('Read through', byTool, (reads) => reads.read_through)}
+    <p class="card-detail">Counting single lines instead of a line with the line before it, ${escapeHtml(formatShare(linesSeenBefore, resultTokens))} of all result tokens were text seen before.</p>
+    ${byWhetherTheAgentChangedTheFile.length === 0 ? '' : `<h3 class="card-subtitle">Reads of a named file, by whether the agent changed that file</h3>
+    <p class="card-detail">A change made by a script the agent ran is not seen, so the never changed row is overstated.</p>
+    ${readBeforeTable('The agent that read the file', byWhetherTheAgentChangedTheFile, (reads) => (reads.agent_changed_a_file_it_read ? 'Changed it at some point' : 'Never changed it'))}`}
+    ${filesByAgents.length === 0 ? '' : `<h3 class="card-subtitle">Files, by how many agents read them</h3>
+    <p class="card-detail">The same file in two checkouts counts as two files here, which is why a file read by one agent can still hold text another agent had read.</p>
+    ${filesByAgentsTable(filesByAgents)}
+    <h3 class="card-subtitle">The files that cost the most to read</h3>
+    ${costliestFilesTable(costliestFiles, view.everyRowShownFor.has('costliest files'))}`}`;
+}
+
 function costliestToolCallsTable(costliestToolCalls, showsEveryCall) {
   const shownCalls = showsEveryCall ? costliestToolCalls : costliestToolCalls.slice(0, 10);
   const callRows = shownCalls
@@ -690,7 +803,12 @@ function sessionPage(account, view, chartWidth) {
       'Content costs tokens once when it enters a context and again at every later request, until a compaction removes it. Every token the session sent or received is counted once here, under the content it belongs to.',
       whereTheTokensWent(account, view),
     )}
-    ${card('Who spent it', 'Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.everyRowShownFor.has('agents')))}
+    ${card(
+      'What was read, and what had been read before',
+      'Each tool result is compared with everything read or written earlier in the session, a line together with the line before it. Text that matches had been seen before: read by another agent, read by this agent before a compaction removed it, still in this agent\'s context, or written by another agent during the session. Tokens are what the results cost over their life in the context.',
+      whatWasRead(account.what_was_read, view),
+    )}
+    ${card('Who spent it','Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.everyRowShownFor.has('agents')))}
     ${card(
       'How large the main thread context was at each request',
       `Each step along the bottom is one request, so the filled area is everything the main thread sent to the model. ${formatWholeNumber(compactions.length)} compactions cut the context back down.`,

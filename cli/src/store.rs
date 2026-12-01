@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 3;
+const STORE_SCHEMA_VERSION: i64 = 4;
 
 const STORE_SCHEMA: &str = "
 CREATE TABLE transcript_file (
@@ -93,6 +93,15 @@ CREATE TABLE bash_program (
     subcommand TEXT,
     PRIMARY KEY (tool_call_id, position)
 );
+CREATE TABLE file_touch (
+    tool_call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    was_changed INTEGER NOT NULL,
+    PRIMARY KEY (tool_call_id, position)
+);
 CREATE TABLE prompt (
     record_uuid TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -164,6 +173,19 @@ CREATE TABLE attribution_check (
     shrinks_without_a_compaction INTEGER NOT NULL,
     growths_with_nothing_recorded INTEGER NOT NULL
 );
+CREATE TABLE result_reread (
+    tool_call_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    text_bytes INTEGER NOT NULL,
+    line_bytes_still_in_context INTEGER NOT NULL,
+    line_bytes_from_an_earlier_context INTEGER NOT NULL,
+    line_bytes_another_agent_read INTEGER NOT NULL,
+    line_bytes_another_agent_wrote INTEGER NOT NULL,
+    passage_bytes_still_in_context INTEGER NOT NULL,
+    passage_bytes_from_an_earlier_context INTEGER NOT NULL,
+    passage_bytes_another_agent_read INTEGER NOT NULL,
+    passage_bytes_another_agent_wrote INTEGER NOT NULL
+);
 CREATE TABLE record_type_count (
     transcript_file_id INTEGER NOT NULL,
     record_type TEXT NOT NULL,
@@ -182,9 +204,12 @@ CREATE INDEX context_piece_by_session ON context_piece (session_id, kind);
 CREATE INDEX context_piece_spend_by_agent ON context_piece_spend (agent_id);
 CREATE INDEX tool_call_by_reader ON tool_call (result_read_by_message_id);
 CREATE INDEX bash_program_by_session ON bash_program (session_id);
+CREATE INDEX file_touch_by_session ON file_touch (session_id, path);
+CREATE INDEX result_reread_by_session ON result_reread (session_id);
+CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 11] = [
+const COUNTED_TABLES: [&str; 13] = [
     "transcript_file",
     "session",
     "agent",
@@ -192,10 +217,12 @@ const COUNTED_TABLES: [&str; 11] = [
     "request",
     "tool_call",
     "bash_program",
+    "file_touch",
     "prompt",
     "attachment",
     "compaction",
     "context_piece",
+    "result_reread",
 ];
 
 pub struct Store {
@@ -272,6 +299,15 @@ pub struct BashProgramRow<'row> {
     pub session_id: &'row str,
     pub program: &'row str,
     pub subcommand: Option<&'row str>,
+}
+
+pub struct FileTouchRow<'row> {
+    pub tool_call_id: &'row str,
+    pub position: usize,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub path: &'row str,
+    pub was_changed: bool,
 }
 
 pub struct ToolResultRow<'row> {
@@ -723,6 +759,26 @@ impl Store {
                 ])
             })
             .or_say("recording a program a Bash call ran")?;
+        Ok(())
+    }
+
+    pub fn insert_file_touch(&self, file_touch: &FileTouchRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO file_touch (tool_call_id, position, session_id, agent_id, path, was_changed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(tool_call_id, position) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    file_touch.tool_call_id,
+                    sqlite_integer(file_touch.position),
+                    file_touch.session_id,
+                    file_touch.agent_id,
+                    file_touch.path,
+                    file_touch.was_changed
+                ])
+            })
+            .or_say("recording a file a tool call touched")?;
         Ok(())
     }
 

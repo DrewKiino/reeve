@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::attribution::attribute_agent;
 use crate::parse::{parse_transcript_file, RecordHandling};
+use crate::rereading::measure_rereading;
 use crate::store::Store;
 use crate::transcript_files::transcript_files_under;
 
@@ -37,11 +38,13 @@ pub fn read_new_transcript_lines(
         transcript_file_count: transcript_files.len() as u64,
         ..ParseRun::default()
     };
+    let mut sessions_with_new_lines: BTreeSet<&str> = BTreeSet::new();
     for transcript_file in &transcript_files {
         match parse_transcript_file(store, transcript_file) {
             Ok(file_outcome) => {
                 if file_outcome.lines_added > 0 {
                     run.files_with_new_lines += 1;
+                    sessions_with_new_lines.insert(&transcript_file.session_id);
                     if let Err(failure) = attribute_agent(
                         store,
                         &transcript_file.session_id,
@@ -74,6 +77,12 @@ pub fn read_new_transcript_lines(
                 run.files_that_failed += 1;
                 eprintln!("reeve: {failure}");
             }
+        }
+    }
+    for session_id in sessions_with_new_lines {
+        if let Err(failure) = measure_rereading(store, session_id) {
+            run.files_that_failed += 1;
+            eprintln!("reeve: {failure}");
         }
     }
     run.elapsed_seconds = started.elapsed().as_secs_f64();
