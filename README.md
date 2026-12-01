@@ -81,6 +81,21 @@ A sixth test kept the stock tools and no answer, and changed only how that agent
 
 One line of instruction cut the requests further than the board tools did. Locating first cut tokens again at the same number of requests, because the code entered the context later. Three small agents saved nothing: together they read more code and made more requests than one agent. Cost fell much less than tokens in every row, because a token sent again is billed at the cache read rate, well below a token read for the first time or written. The prompts are `prompt-batch-line.txt`, `prompt-locate-then-read.txt`, `prompt-reading-list.txt` and `prompt-part-1.txt` to `prompt-part-3.txt` in the run folder. Whether any report is correct was not checked.
 
+A seventh test checked the reports of the sixth, twelve in all, in two ways.
+
+The first counts places. A place is ten lines of a file that a report cites. Of the places two stock reports both cite, the third stock report cites 88% on average, the batching reports 84%, the reading list reports 82% and the locate-first reports 74%.
+
+The second is a grader for each report: an agent that is not told how the report was made, reads the cited code, runs the searches behind every "only", "never" and count, and lists the claims it can quote code against.
+
+| Report from | Claims checked | Wrong | Wrong in each run |
+|---|---|---|---|
+| stock | 453 | 9 | 2, 4, 3 |
+| told to batch | 408 | 9 | 7, 1, 1 |
+| told to locate first | 408 | 15 | 1, 4, 10 |
+| handed a reading list | 463 | 8 | 1, 4, 3 |
+
+Forty of the 41 wrong verdicts were checked by hand against the code and all forty held. Most are a count that is off or a search said to have one hit that has more. Five of the ten in the third locate-first run are functions the report says it could not locate, each of which is defined in `document.rs` or `paint_tree.rs`. So the claims are right about as often however the agent was told to work, the batching line loses nothing that three runs can show, and locating first gives a thinner report. A grader does not see what a report leaves out, and each report had one grader. The grader's prompt is `grade-head.txt` in the run folder, and the graders cost $15.55 together.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
