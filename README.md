@@ -69,6 +69,18 @@ A fourth test kept the stock tools and changed only that agent's prompt. With th
 
 A fifth test combined the full answer in the prompt with these tools. Three runs used 1.9M, 2.0M and 1.2M tokens, 65% lower than the stock tools on average, in 23 requests against 47. The same agent had used 10.6M when it first ran inside a session that carried about 70K tokens of system prompt and tool definitions on every request; every run in these tests was started from the command line with none of that.
 
+A sixth test kept the stock tools and no answer, and changed only how that agent was told to work. Three runs of each, against the stock runs of the third test.
+
+| Told to | Tokens per run | Requests | Code read | Cost at list prices |
+|---|---|---|---|---|
+| nothing (stock) | 5.4M, 4.2M, 4.7M | 47 | 141K | $2.81 |
+| make every independent call in the same turn | 1.9M, 2.0M, 2.6M | 17 | 166K | $2.45 |
+| locate with searches only, then send every read in one turn | 1.4M, 1.2M, 1.4M | 17 | 146K | $2.20 |
+| read a list of 40 ranges first, taken from a stock run | 0.7M, 1.1M, 0.9M | 8 | 121K | $1.82 |
+| answer three of the nine questions, as one of three agents | 3.7M, 4.1M, 5.3M for the three together | 70 | 248K | $3.90 |
+
+One line of instruction cut the requests further than the board tools did. Locating first cut tokens again at the same number of requests, because the code entered the context later. Three small agents saved nothing: together they read more code and made more requests than one agent. Cost fell much less than tokens in every row, because a token sent again is billed at the cache read rate, well below a token read for the first time or written. The prompts are `prompt-batch-line.txt`, `prompt-locate-then-read.txt`, `prompt-reading-list.txt` and `prompt-part-1.txt` to `prompt-part-3.txt` in the run folder. Whether any report is correct was not checked.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
