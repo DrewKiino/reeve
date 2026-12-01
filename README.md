@@ -65,6 +65,8 @@ Two tests on 2026-12-01 replayed one read-only agent, whose job is to check a dr
 
 A third test replayed an agent whose job is to work out how the code behaves. With the stock tools three runs used 5.4M, 4.2M and 4.7M tokens. With these tools three runs used 3.6M, 2.6M and 4.4M. Both read the same amount of code, about 140K tokens. These tools made fewer requests, 35 on average against 47, because `read` takes several ranges in one call. `about` was called two or three times a run and `findings` once in all three, so the difference is not from what the board knows.
 
+A fourth test kept the stock tools and changed only that agent's prompt. With the board's 59 warmest facts about the files the prompt names pasted in, three runs used 5.1M, 5.9M and 4.4M tokens, no lower than stock. With the full correct answer pasted in, three runs used 2.8M, 3.2M and 2.9M, which is 38% lower on average. Handed the answer, the agent still read about 100K tokens of code to check it, against about 140K without.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
