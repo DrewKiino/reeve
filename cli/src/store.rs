@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 2;
+const STORE_SCHEMA_VERSION: i64 = 3;
 
 const STORE_SCHEMA: &str = "
 CREATE TABLE transcript_file (
@@ -84,6 +84,14 @@ CREATE TABLE tool_call (
     call_byte_offset INTEGER NOT NULL,
     result_byte_offset INTEGER,
     result_read_by_message_id TEXT
+);
+CREATE TABLE bash_program (
+    tool_call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    program TEXT NOT NULL,
+    subcommand TEXT,
+    PRIMARY KEY (tool_call_id, position)
 );
 CREATE TABLE prompt (
     record_uuid TEXT PRIMARY KEY,
@@ -173,15 +181,17 @@ CREATE INDEX context_piece_by_agent ON context_piece (agent_id);
 CREATE INDEX context_piece_by_session ON context_piece (session_id, kind);
 CREATE INDEX context_piece_spend_by_agent ON context_piece_spend (agent_id);
 CREATE INDEX tool_call_by_reader ON tool_call (result_read_by_message_id);
+CREATE INDEX bash_program_by_session ON bash_program (session_id);
 ";
 
-const COUNTED_TABLES: [&str; 10] = [
+const COUNTED_TABLES: [&str; 11] = [
     "transcript_file",
     "session",
     "agent",
     "request_attempt",
     "request",
     "tool_call",
+    "bash_program",
     "prompt",
     "attachment",
     "compaction",
@@ -254,6 +264,14 @@ pub struct ToolCallRow<'row> {
     pub input_json_bytes: usize,
     pub transcript_file_id: i64,
     pub call_byte_offset: u64,
+}
+
+pub struct BashProgramRow<'row> {
+    pub tool_call_id: &'row str,
+    pub position: usize,
+    pub session_id: &'row str,
+    pub program: &'row str,
+    pub subcommand: Option<&'row str>,
 }
 
 pub struct ToolResultRow<'row> {
@@ -686,6 +704,25 @@ impl Store {
                 ])
             })
             .or_say("recording a tool call")?;
+        Ok(())
+    }
+
+    pub fn insert_bash_program(&self, bash_program: &BashProgramRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO bash_program (tool_call_id, position, session_id, program, subcommand)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(tool_call_id, position) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    bash_program.tool_call_id,
+                    sqlite_integer(bash_program.position),
+                    bash_program.session_id,
+                    bash_program.program,
+                    bash_program.subcommand
+                ])
+            })
+            .or_say("recording a program a Bash call ran")?;
         Ok(())
     }
 

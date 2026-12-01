@@ -82,6 +82,11 @@ pub struct ContentBlock<'line> {
 }
 
 #[derive(Deserialize)]
+pub struct BashInput {
+    pub command: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRecord<'line> {
     pub uuid: Option<String>,

@@ -3,6 +3,7 @@
 const MILLISECONDS_PER_HOUR = 3600000;
 const MILLISECONDS_PER_MINUTE = 60000;
 const ROWS_SHOWN_BEFORE_SHOW_ALL = 15;
+const SUBCOMMANDS_NAMED_UNDER_A_PROGRAM = 5;
 const SESSIONS_SHOWN_BEFORE_SHOW_ALL = 100;
 const CARD_SIDE_PADDING = 24;
 const NARROWEST_CHART = 320;
@@ -511,6 +512,74 @@ function tokensByToolTable(tokensByTool, sessionTokens, showsEveryTool) {
     ${tokensByTool.length > shownTools.length ? showAllButton('tools by tokens', tokensByTool.length, 'tools') : ''}`;
 }
 
+function bashProgramsLargestFirst(bashByCommand) {
+  const programsByName = new Map();
+  for (const command of bashByCommand) {
+    const program = programsByName.get(command.program) ?? {
+      name: command.program,
+      calls: command.program_calls,
+      callsAlone: 0,
+      resultEnteredAloneTokens: 0,
+      resultTokens: 0,
+      inputTokens: 0,
+      subcommands: [],
+    };
+    program.callsAlone += command.calls_alone;
+    program.resultEnteredAloneTokens += command.result_entered_alone_tokens;
+    program.resultTokens += command.command_result_tokens;
+    program.inputTokens += command.command_input_tokens;
+    if (command.subcommand != null) {
+      program.subcommands.push({ name: command.subcommand, tokens: command.command_result_tokens + command.command_input_tokens });
+    }
+    programsByName.set(command.program, program);
+  }
+  return [...programsByName.values()].sort(
+    (first, second) => second.resultTokens + second.inputTokens - (first.resultTokens + first.inputTokens),
+  );
+}
+
+function largestSubcommands(program) {
+  const programTokens = program.resultTokens + program.inputTokens;
+  const named = program.subcommands
+    .slice(0, SUBCOMMANDS_NAMED_UNDER_A_PROGRAM)
+    .map((subcommand) => `${subcommand.name} ${formatShare(subcommand.tokens, programTokens)}`);
+  const notNamed = program.subcommands.length - named.length;
+  return notNamed > 0 ? [...named, `${formatWholeNumber(notNamed)} more`].join(', ') : named.join(', ');
+}
+
+function bashByCommandTable(bashByCommand, sessionTokens, showsEveryProgram) {
+  const programs = bashProgramsLargestFirst(bashByCommand);
+  const largestProgramTokens = Math.max(1, ...programs.map((program) => program.resultTokens + program.inputTokens));
+  const shownPrograms = showsEveryProgram ? programs : programs.slice(0, ROWS_SHOWN_BEFORE_SHOW_ALL);
+  const programRows = shownPrograms
+    .map((program) => {
+      const programTokens = program.resultTokens + program.inputTokens;
+      const subcommands = largestSubcommands(program);
+      const averageResultAlone = program.callsAlone > 0 ? formatCompactNumber(program.resultEnteredAloneTokens / program.callsAlone) : 'never alone';
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(program.name)}</div>${subcommands ? `<div class="row-detail">${escapeHtml(subcommands)}</div>` : ''}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(program.calls))}</td>
+        <td class="meter-cell">${meter('neutral', programTokens, largestProgramTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(programTokens))}</td>
+        <td class="number">${escapeHtml(formatShare(programTokens, sessionTokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(program.resultTokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(program.inputTokens))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(program.callsAlone))}</td>
+        <td class="number">${escapeHtml(averageResultAlone)}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Program</th><th class="number">Calls it ran in</th><th colspan="2">Its results and calls</th><th class="number">Share</th>
+        <th class="number">Results</th><th class="number">Calls written</th>
+        <th class="number">Calls it ran alone in</th><th class="number">Average result alone</th>
+      </tr></thead>
+      <tbody>${programRows}</tbody>
+    </table></div>
+    ${programs.length > shownPrograms.length ? showAllButton('bash programs', programs.length, 'programs') : ''}`;
+}
+
 function costliestToolCallsTable(costliestToolCalls, showsEveryCall) {
   const shownCalls = showsEveryCall ? costliestToolCalls : costliestToolCalls.slice(0, 10);
   const callRows = shownCalls
@@ -555,7 +624,13 @@ function attachmentsTable(attachments) {
 }
 
 function whereTheTokensWent(account, view) {
-  const { tokens_by_kind: tokensByKind, tokens_by_tool: tokensByTool, costliest_tool_calls: costliestToolCalls, attachments } = account;
+  const {
+    tokens_by_kind: tokensByKind,
+    tokens_by_tool: tokensByTool,
+    bash_by_command: bashByCommand,
+    costliest_tool_calls: costliestToolCalls,
+    attachments,
+  } = account;
   if (tokensByKind.length === 0) {
     return '<p class="page-note">No requests in this session to account for.</p>';
   }
@@ -564,6 +639,9 @@ function whereTheTokensWent(account, view) {
     <h3 class="card-subtitle">By tool</h3>
     <p class="card-detail">Its results and calls is what the tool itself put in the context. Requests it set off is the size of the requests made because the tool returned, which read the whole context again, so that column overlaps the others.</p>
     ${tokensByToolTable(tokensByTool, sessionTokens, view.everyRowShownFor.has('tools by tokens'))}
+    ${bashByCommand.length === 0 ? '' : `<h3 class="card-subtitle">Bash, by program</h3>
+    <p class="card-detail">The programs each Bash call ran, read from its command. A program that only reads a pipe is not counted, so git log piped into head is git log. A call that ran several programs is split among them in proportion to what each returns when it runs alone, so their figures are estimates. Under a program are its largest subcommands, as shares of the program.</p>
+    ${bashByCommandTable(bashByCommand, sessionTokens, view.everyRowShownFor.has('bash programs'))}`}
     <h3 class="card-subtitle">The costliest single tool calls</h3>
     ${costliestToolCallsTable(costliestToolCalls, view.everyRowShownFor.has('costliest tool calls'))}
     <h3 class="card-subtitle">What the harness attached</h3>

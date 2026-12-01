@@ -8,6 +8,7 @@ use crate::transcript_text::what_a_tool_call_did;
 
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
 const MILLISECONDS_PER_HOUR: i64 = 3_600_000;
+const BASH_CALL_THAT_RAN_NO_PROGRAM: &str = "no program";
 
 pub struct Accounts {
     connection: Connection,
@@ -202,6 +203,58 @@ impl Accounts {
              ORDER BY COALESCE(own.result_tokens, 0) + COALESCE(own.input_tokens, 0) DESC",
             params![session_id],
         )?;
+        let bash_by_command = self.rows(
+            &format!("WITH call AS (
+                SELECT tool_call_id,
+                       SUM(CASE WHEN kind = 'tool result' THEN carried_tokens ELSE 0 END) AS result_tokens,
+                       SUM(CASE WHEN kind = 'tool result' THEN entered_tokens ELSE 0 END) AS result_entered_tokens,
+                       SUM(CASE WHEN kind = 'tool input' THEN carried_tokens + output_tokens ELSE 0 END) AS input_tokens
+                FROM context_piece
+                WHERE session_id = ?1 AND tool_name = 'Bash'
+                GROUP BY tool_call_id
+             ), ran AS (
+                SELECT tool_call_id, program, subcommand,
+                       program || COALESCE(' ' || subcommand, '') AS command,
+                       COUNT(*) OVER (PARTITION BY tool_call_id) AS programs_in_call
+                FROM bash_program WHERE session_id = ?1
+                UNION ALL
+                SELECT tool_call_id, '{BASH_CALL_THAT_RAN_NO_PROGRAM}', NULL, '{BASH_CALL_THAT_RAN_NO_PROGRAM}', 1
+                FROM tool_call
+                WHERE session_id = ?1 AND tool_name = 'Bash'
+                  AND NOT EXISTS (SELECT 1 FROM bash_program WHERE bash_program.tool_call_id = tool_call.tool_call_id)
+             ), alone AS (
+                SELECT ran.command, AVG(call.result_entered_tokens) AS average_result_alone
+                FROM ran JOIN call USING (tool_call_id)
+                WHERE ran.programs_in_call = 1
+                GROUP BY ran.command
+             ), any_program_alone AS (
+                SELECT AVG(call.result_entered_tokens) AS average_result_alone
+                FROM ran JOIN call USING (tool_call_id)
+                WHERE ran.programs_in_call = 1
+             ), program_called AS (
+                SELECT program, COUNT(DISTINCT tool_call_id) AS program_calls FROM ran GROUP BY program
+             ), weighed AS (
+                SELECT ran.*,
+                       COALESCE(alone.average_result_alone, any_program_alone.average_result_alone, 1.0) AS typical_result
+                FROM ran LEFT JOIN alone USING (command) CROSS JOIN any_program_alone
+             ), shared AS (
+                SELECT weighed.*, SUM(typical_result) OVER (PARTITION BY tool_call_id) AS typical_result_of_the_call
+                FROM weighed
+             )
+             SELECT shared.command, shared.program, shared.subcommand,
+                    COUNT(*) AS calls,
+                    MAX(program_called.program_calls) AS program_calls,
+                    SUM(shared.programs_in_call = 1 AND call.tool_call_id IS NOT NULL) AS calls_alone,
+                    COALESCE(SUM(CASE WHEN shared.programs_in_call = 1 THEN call.result_entered_tokens END), 0) AS result_entered_alone_tokens,
+                    SUM(COALESCE(call.result_tokens, 0) * CASE
+                        WHEN shared.typical_result_of_the_call > 0 THEN shared.typical_result / shared.typical_result_of_the_call
+                        ELSE 1.0 / shared.programs_in_call END) AS command_result_tokens,
+                    SUM(COALESCE(call.input_tokens, 0) / shared.programs_in_call) AS command_input_tokens
+             FROM shared LEFT JOIN call USING (tool_call_id) JOIN program_called USING (program)
+             GROUP BY shared.command
+             ORDER BY command_result_tokens + command_input_tokens DESC"),
+            params![session_id],
+        )?;
         let attachments = self.rows(
             "SELECT detail AS attachment_kind, COUNT(*) AS times,
                     SUM(carried_tokens) AS carried_tokens,
@@ -250,6 +303,7 @@ impl Accounts {
             "hours": hours,
             "tokens_by_kind": tokens_by_kind,
             "tokens_by_tool": tokens_by_tool,
+            "bash_by_command": bash_by_command,
             "attachments": attachments,
             "costliest_tool_calls": costliest_tool_calls,
             "attribution_check": attribution_check,

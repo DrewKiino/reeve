@@ -3,6 +3,7 @@ mod attribution;
 mod parse;
 mod parse_run;
 mod serve;
+mod shell_command;
 mod store;
 mod timestamp;
 mod transcript_files;

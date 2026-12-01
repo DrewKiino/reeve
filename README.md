@@ -33,6 +33,8 @@ A piece is a tool result, a tool call the model wrote, model thinking, a model r
 
 The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their size in bytes, and pieces recorded before a context's first request are sized from the tokens per byte the agent measured elsewhere, so those two splits are estimates.
 
+Bash is broken down by the programs its calls ran. Reeve reads each Bash command and names the program that starts each pipeline, with its subcommand for programs such as git and cargo, so `cd repo && git log | head` is `git log`. It follows a variable or shell function the same command defined, and leaves out words that run no program, such as `cd` and `export`. A call that ran several programs is split among them in proportion to what each returns when it runs alone in that session, so those figures are estimates.
+
 The accounts are in tokens, split by input, cache write and cache read. The transcripts carry no prices.
 
 ## What the store holds
@@ -46,6 +48,7 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `request_attempt` | request sent to the model |
 | `request` | request the model answered, with its token counts |
 | `tool_call` | tool call, with when it was called, when its result came back, and the request that first read the result |
+| `bash_program` | program a Bash call ran, with its subcommand |
 | `prompt` | message sent to an agent that is not a tool result |
 | `attachment` | thing the harness attached to a context |
 | `compaction` | compaction, with the tokens before and after |

@@ -4,15 +4,16 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use serde_json::value::RawValue;
 
+use crate::shell_command::programs_a_shell_command_runs;
 use crate::store::{
-    AgentRow, AttachmentRow, CompactionRow, PromptRow, RequestAttemptRow, RequestEntryRow,
-    SessionFacts, Store, ToolCallRow, ToolResultRow, TranscriptFileProgress,
+    AgentRow, AttachmentRow, BashProgramRow, CompactionRow, PromptRow, RequestAttemptRow,
+    RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow, TranscriptFileProgress,
 };
 use crate::timestamp::unix_milliseconds_from_iso_timestamp;
 use crate::transcript_files::TranscriptFile;
 use crate::transcript_records::{
-    ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord, ContentBlock,
-    CostStateRecord, RecordHead, TitleRecord, UserRecord,
+    ApiRequestRecord, AssistantRecord, AttachmentRecord, BashInput, CompactBoundaryRecord,
+    ContentBlock, CostStateRecord, RecordHead, TitleRecord, UserRecord,
 };
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
@@ -20,6 +21,7 @@ const LINE_END: u8 = b'\n';
 const SYNTHETIC_MODEL_NAME: &str = "<synthetic>";
 const RECORD_WITHOUT_A_TYPE: &str = "no-type";
 const TOOL_USE_BLOCK: &str = "tool_use";
+const BASH_TOOL_NAME: &str = "Bash";
 const TOOL_RESULT_BLOCK: &str = "tool_result";
 const TEXT_BLOCK: &str = "text";
 const THINKING_BLOCK: &str = "thinking";
@@ -397,8 +399,37 @@ impl FileReading<'_> {
                 transcript_file_id: self.transcript_file_id,
                 call_byte_offset: line_byte_offset,
             })?;
+            if tool_name == BASH_TOOL_NAME {
+                self.record_programs_a_bash_call_ran(tool_call_id, block.input)?;
+            }
         }
         Ok(true)
+    }
+
+    fn record_programs_a_bash_call_ran(
+        &self,
+        tool_call_id: &str,
+        bash_input: Option<&RawValue>,
+    ) -> Result<(), String> {
+        let Some(shell_command) = bash_input
+            .and_then(|bash_input| serde_json::from_str::<BashInput>(bash_input.get()).ok())
+            .and_then(|bash_input| bash_input.command)
+        else {
+            return Ok(());
+        };
+        for (position, program_run) in programs_a_shell_command_runs(&shell_command)
+            .iter()
+            .enumerate()
+        {
+            self.store.insert_bash_program(&BashProgramRow {
+                tool_call_id,
+                position,
+                session_id: &self.transcript_file.session_id,
+                program: &program_run.program,
+                subcommand: program_run.subcommand.as_deref(),
+            })?;
+        }
+        Ok(())
     }
 
     fn request_belongs_to_another_file(&mut self, message_id: &str) -> Result<bool, String> {
