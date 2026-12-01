@@ -48,6 +48,19 @@ pub struct TokenUsage {
     pub output_tokens: Option<i64>,
     pub cache_creation_input_tokens: Option<i64>,
     pub cache_read_input_tokens: Option<i64>,
+    pub cache_creation: Option<CacheWriteByLifetime>,
+    pub output_tokens_details: Option<OutputTokenDetails>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CacheWriteByLifetime {
+    pub ephemeral_5m_input_tokens: Option<i64>,
+    pub ephemeral_1h_input_tokens: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct OutputTokenDetails {
+    pub thinking_tokens: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +73,32 @@ pub struct ContentBlock<'line> {
     pub is_error: Option<bool>,
     #[serde(borrow)]
     pub input: Option<&'line RawValue>,
+    #[serde(borrow)]
+    pub content: Option<&'line RawValue>,
+    #[serde(borrow)]
+    pub text: Option<&'line RawValue>,
+    #[serde(borrow)]
+    pub thinking: Option<&'line RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRecord<'line> {
+    pub uuid: Option<String>,
+    pub attachment: Option<AttachmentKind>,
+    pub rendered_role: Option<String>,
+    #[serde(borrow)]
+    pub rendered: Option<Vec<RenderedPart<'line>>>,
+}
+
+#[derive(Deserialize)]
+pub struct AttachmentKind {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RenderedPart<'line> {
     #[serde(borrow)]
     pub content: Option<&'line RawValue>,
 }

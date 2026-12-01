@@ -1,4 +1,5 @@
 mod accounts;
+mod attribution;
 mod parse;
 mod parse_run;
 mod serve;
@@ -6,6 +7,7 @@ mod store;
 mod timestamp;
 mod transcript_files;
 mod transcript_records;
+mod transcript_text;
 
 use std::io::Write as _;
 use std::path::PathBuf;

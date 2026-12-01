@@ -2,15 +2,17 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+use serde_json::value::RawValue;
+
 use crate::store::{
-    AgentRow, CompactionRow, PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, Store,
-    ToolCallRow, ToolResultRow, TranscriptFileProgress,
+    AgentRow, AttachmentRow, CompactionRow, PromptRow, RequestAttemptRow, RequestEntryRow,
+    SessionFacts, Store, ToolCallRow, ToolResultRow, TranscriptFileProgress,
 };
 use crate::timestamp::unix_milliseconds_from_iso_timestamp;
 use crate::transcript_files::TranscriptFile;
 use crate::transcript_records::{
-    ApiRequestRecord, AssistantRecord, CompactBoundaryRecord, ContentBlock, CostStateRecord,
-    RecordHead, TitleRecord, UserRecord,
+    ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord, ContentBlock,
+    CostStateRecord, RecordHead, TitleRecord, UserRecord,
 };
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
@@ -19,15 +21,18 @@ const SYNTHETIC_MODEL_NAME: &str = "<synthetic>";
 const RECORD_WITHOUT_A_TYPE: &str = "no-type";
 const TOOL_USE_BLOCK: &str = "tool_use";
 const TOOL_RESULT_BLOCK: &str = "tool_result";
+const TEXT_BLOCK: &str = "text";
+const THINKING_BLOCK: &str = "thinking";
+const ATTACHMENT_WITHOUT_A_KIND: &str = "no-kind";
+const JSON_STRING_QUOTE_BYTES: usize = 2;
 
-const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 22] = [
+const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 21] = [
     "agent-name",
     "api-request-blob",
     "api-request-shape",
     "artifact-autoreact-ledger",
     "artifact-comment-monitor",
     "atis-latch",
-    "attachment",
     "bridge-session",
     "data-flow-incomplete",
     "data-flow-records",
@@ -94,6 +99,7 @@ enum RecordKind {
     User,
     ApiRequest,
     CompactBoundary,
+    Attachment,
     Title,
     CostState,
     Other(RecordHandling),
@@ -256,7 +262,12 @@ impl FileReading<'_> {
             }
             RecordKind::User => self.read_user_record(line, line_byte_offset, record_ms)?,
             RecordKind::ApiRequest => self.read_api_request_record(line, record_ms)?,
-            RecordKind::CompactBoundary => self.read_compact_boundary_record(line, record_ms)?,
+            RecordKind::CompactBoundary => {
+                self.read_compact_boundary_record(line, line_byte_offset, record_ms)?
+            }
+            RecordKind::Attachment => {
+                self.read_attachment_record(line, line_byte_offset, record_ms)?
+            }
             RecordKind::Title => self.read_title_record(line),
             RecordKind::CostState => self.read_cost_state_record(line),
             RecordKind::Other(_) => true,
@@ -321,7 +332,18 @@ impl FileReading<'_> {
         if self.request_belongs_to_another_file(message_id)? {
             return Ok(true);
         }
+        let content_blocks = match message
+            .content
+            .map(|content| content.get())
+            .filter(|content| content.starts_with('['))
+        {
+            Some(content_blocks) => serde_json::from_str::<Vec<ContentBlock>>(content_blocks).ok(),
+            None => Some(Vec::new()),
+        };
+        let content_blocks_were_understood = content_blocks.is_some();
+        let content_blocks = content_blocks.unwrap_or_default();
         let usage = message.usage.unwrap_or_default();
+        let cache_write_by_lifetime = usage.cache_creation.unwrap_or_default();
         self.store.upsert_request_entry(&RequestEntryRow {
             message_id,
             session_id: &self.transcript_file.session_id,
@@ -333,21 +355,28 @@ impl FileReading<'_> {
             input_tokens: usage.input_tokens.unwrap_or(0),
             output_tokens: usage.output_tokens.unwrap_or(0),
             cache_write_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+            cache_write_5m_tokens: cache_write_by_lifetime
+                .ephemeral_5m_input_tokens
+                .unwrap_or(0),
+            cache_write_1h_tokens: cache_write_by_lifetime
+                .ephemeral_1h_input_tokens
+                .unwrap_or(0),
             cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+            thinking_tokens: usage
+                .output_tokens_details
+                .and_then(|details| details.thinking_tokens)
+                .unwrap_or(0),
+            text_json_bytes: bytes_of_blocks(&content_blocks, TEXT_BLOCK, |block| block.text),
+            thinking_json_bytes: bytes_of_blocks(&content_blocks, THINKING_BLOCK, |block| {
+                block.thinking
+            }),
             stop_reason: message.stop_reason.as_deref(),
             transcript_file_id: self.transcript_file_id,
             entry_byte_offset: line_byte_offset,
         })?;
-        let Some(content_blocks) = message
-            .content
-            .map(|content| content.get())
-            .filter(|content| content.starts_with('['))
-        else {
-            return Ok(true);
-        };
-        let Ok(content_blocks) = serde_json::from_str::<Vec<ContentBlock>>(content_blocks) else {
+        if !content_blocks_were_understood {
             return Ok(false);
-        };
+        }
         for block in content_blocks {
             if block.block_type.as_deref() != Some(TOOL_USE_BLOCK) {
                 continue;
@@ -470,9 +499,50 @@ impl FileReading<'_> {
         Ok(true)
     }
 
+    fn read_attachment_record(
+        &mut self,
+        line: &[u8],
+        line_byte_offset: u64,
+        record_ms: Option<i64>,
+    ) -> Result<bool, String> {
+        let Ok(record) = serde_json::from_slice::<AttachmentRecord>(line) else {
+            return Ok(false);
+        };
+        let (Some(at_ms), Some(record_uuid)) = (record_ms, record.uuid.as_deref()) else {
+            return Ok(false);
+        };
+        let rendered_json_bytes = record
+            .rendered
+            .unwrap_or_default()
+            .iter()
+            .map(|rendered_part| {
+                rendered_part
+                    .content
+                    .map_or(0, |content| content.get().len())
+            })
+            .sum();
+        self.store.insert_attachment(&AttachmentRow {
+            record_uuid,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            at_ms,
+            attachment_kind: record
+                .attachment
+                .and_then(|attachment| attachment.kind)
+                .as_deref()
+                .unwrap_or(ATTACHMENT_WITHOUT_A_KIND),
+            rendered_role: record.rendered_role.as_deref(),
+            rendered_json_bytes,
+            transcript_file_id: self.transcript_file_id,
+            byte_offset: line_byte_offset,
+        })?;
+        Ok(true)
+    }
+
     fn read_compact_boundary_record(
         &mut self,
         line: &[u8],
+        line_byte_offset: u64,
         record_ms: Option<i64>,
     ) -> Result<bool, String> {
         let Ok(record) = serde_json::from_slice::<CompactBoundaryRecord>(line) else {
@@ -492,6 +562,8 @@ impl FileReading<'_> {
             tokens_before: compact_metadata.pre_tokens,
             tokens_after: compact_metadata.post_tokens,
             duration_ms: compact_metadata.duration_ms,
+            transcript_file_id: self.transcript_file_id,
+            byte_offset: line_byte_offset,
         })?;
         Ok(true)
     }
@@ -521,8 +593,27 @@ impl FileReading<'_> {
     }
 }
 
+fn bytes_of_blocks<'line>(
+    content_blocks: &[ContentBlock<'line>],
+    block_type: &str,
+    json_string_of: impl Fn(&ContentBlock<'line>) -> Option<&'line RawValue>,
+) -> usize {
+    content_blocks
+        .iter()
+        .filter(|block| block.block_type.as_deref() == Some(block_type))
+        .filter_map(&json_string_of)
+        .map(|json_string| {
+            json_string
+                .get()
+                .len()
+                .saturating_sub(JSON_STRING_QUOTE_BYTES)
+        })
+        .sum()
+}
+
 fn classify_record(record_type: &str, subtype: Option<&str>) -> (String, RecordKind) {
     match record_type {
+        "attachment" => (record_type.to_owned(), RecordKind::Attachment),
         "assistant" => (record_type.to_owned(), RecordKind::Assistant),
         "user" => (record_type.to_owned(), RecordKind::User),
         "api-request" => (record_type.to_owned(), RecordKind::ApiRequest),

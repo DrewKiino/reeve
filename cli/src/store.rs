@@ -3,7 +3,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 1;
+const STORE_SCHEMA_VERSION: i64 = 2;
 
 const STORE_SCHEMA: &str = "
 CREATE TABLE transcript_file (
@@ -59,7 +59,12 @@ CREATE TABLE request (
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     cache_write_tokens INTEGER NOT NULL,
+    cache_write_5m_tokens INTEGER NOT NULL,
+    cache_write_1h_tokens INTEGER NOT NULL,
     cache_read_tokens INTEGER NOT NULL,
+    thinking_tokens INTEGER NOT NULL,
+    text_json_bytes INTEGER NOT NULL,
+    thinking_json_bytes INTEGER NOT NULL,
     stop_reason TEXT,
     transcript_file_id INTEGER NOT NULL,
     first_entry_byte_offset INTEGER NOT NULL
@@ -77,7 +82,8 @@ CREATE TABLE tool_call (
     is_error INTEGER,
     transcript_file_id INTEGER NOT NULL,
     call_byte_offset INTEGER NOT NULL,
-    result_byte_offset INTEGER
+    result_byte_offset INTEGER,
+    result_read_by_message_id TEXT
 );
 CREATE TABLE prompt (
     record_uuid TEXT PRIMARY KEY,
@@ -98,7 +104,57 @@ CREATE TABLE compaction (
     trigger_kind TEXT,
     tokens_before INTEGER,
     tokens_after INTEGER,
-    duration_ms INTEGER
+    duration_ms INTEGER,
+    transcript_file_id INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL
+);
+CREATE TABLE attachment (
+    record_uuid TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    attachment_kind TEXT NOT NULL,
+    rendered_role TEXT,
+    rendered_json_bytes INTEGER NOT NULL,
+    transcript_file_id INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL
+);
+CREATE TABLE context_piece (
+    context_piece_id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT,
+    tool_call_id TEXT,
+    tool_name TEXT,
+    entered_with_message_id TEXT,
+    context_number INTEGER NOT NULL,
+    entered_tokens REAL NOT NULL,
+    output_tokens REAL NOT NULL,
+    carried_tokens REAL NOT NULL,
+    requests_carried INTEGER NOT NULL
+);
+CREATE TABLE context_piece_spend (
+    context_piece_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens REAL NOT NULL,
+    cache_write_5m_tokens REAL NOT NULL,
+    cache_write_1h_tokens REAL NOT NULL,
+    cache_read_tokens REAL NOT NULL,
+    PRIMARY KEY (context_piece_id, model)
+);
+CREATE TABLE attribution_check (
+    agent_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    requests INTEGER NOT NULL,
+    prompt_tokens REAL NOT NULL,
+    attributed_prompt_tokens REAL NOT NULL,
+    output_tokens REAL NOT NULL,
+    attributed_output_tokens REAL NOT NULL,
+    contexts INTEGER NOT NULL,
+    shrinks_without_a_compaction INTEGER NOT NULL,
+    growths_with_nothing_recorded INTEGER NOT NULL
 );
 CREATE TABLE record_type_count (
     transcript_file_id INTEGER NOT NULL,
@@ -113,9 +169,13 @@ CREATE INDEX request_by_session ON request (session_id, first_entry_ms);
 CREATE INDEX tool_call_by_agent ON tool_call (agent_id, called_ms);
 CREATE INDEX tool_call_by_session ON tool_call (session_id, called_ms);
 CREATE INDEX agent_by_session ON agent (session_id);
+CREATE INDEX context_piece_by_agent ON context_piece (agent_id);
+CREATE INDEX context_piece_by_session ON context_piece (session_id, kind);
+CREATE INDEX context_piece_spend_by_agent ON context_piece_spend (agent_id);
+CREATE INDEX tool_call_by_reader ON tool_call (result_read_by_message_id);
 ";
 
-const COUNTED_TABLES: [&str; 8] = [
+const COUNTED_TABLES: [&str; 10] = [
     "transcript_file",
     "session",
     "agent",
@@ -123,7 +183,9 @@ const COUNTED_TABLES: [&str; 8] = [
     "request",
     "tool_call",
     "prompt",
+    "attachment",
     "compaction",
+    "context_piece",
 ];
 
 pub struct Store {
@@ -171,7 +233,12 @@ pub struct RequestEntryRow<'row> {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_write_tokens: i64,
+    pub cache_write_5m_tokens: i64,
+    pub cache_write_1h_tokens: i64,
     pub cache_read_tokens: i64,
+    pub thinking_tokens: i64,
+    pub text_json_bytes: usize,
+    pub thinking_json_bytes: usize,
     pub stop_reason: Option<&'row str>,
     pub transcript_file_id: i64,
     pub entry_byte_offset: u64,
@@ -218,6 +285,20 @@ pub struct CompactionRow<'row> {
     pub tokens_before: Option<i64>,
     pub tokens_after: Option<i64>,
     pub duration_ms: Option<i64>,
+    pub transcript_file_id: i64,
+    pub byte_offset: u64,
+}
+
+pub struct AttachmentRow<'row> {
+    pub record_uuid: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub at_ms: i64,
+    pub attachment_kind: &'row str,
+    pub rendered_role: Option<&'row str>,
+    pub rendered_json_bytes: usize,
+    pub transcript_file_id: i64,
+    pub byte_offset: u64,
 }
 
 #[derive(Default)]
@@ -537,9 +618,15 @@ impl Store {
             .prepare_cached(
                 "INSERT INTO request (message_id, session_id, agent_id, request_ref, api_request_id, model,
                  first_entry_ms, last_entry_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
-                 stop_reason, transcript_file_id, first_entry_byte_offset)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 stop_reason, transcript_file_id, first_entry_byte_offset,
+                 cache_write_5m_tokens, cache_write_1h_tokens, thinking_tokens, text_json_bytes, thinking_json_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(message_id) DO UPDATE SET
+                 cache_write_5m_tokens = MAX(cache_write_5m_tokens, excluded.cache_write_5m_tokens),
+                 cache_write_1h_tokens = MAX(cache_write_1h_tokens, excluded.cache_write_1h_tokens),
+                 thinking_tokens = MAX(thinking_tokens, excluded.thinking_tokens),
+                 text_json_bytes = text_json_bytes + excluded.text_json_bytes,
+                 thinking_json_bytes = thinking_json_bytes + excluded.thinking_json_bytes,
                  request_ref = COALESCE(request_ref, excluded.request_ref),
                  api_request_id = COALESCE(api_request_id, excluded.api_request_id),
                  model = COALESCE(model, excluded.model),
@@ -566,7 +653,12 @@ impl Store {
                     entry.cache_read_tokens,
                     entry.stop_reason,
                     entry.transcript_file_id,
-                    sqlite_integer(entry.entry_byte_offset)
+                    sqlite_integer(entry.entry_byte_offset),
+                    entry.cache_write_5m_tokens,
+                    entry.cache_write_1h_tokens,
+                    entry.thinking_tokens,
+                    sqlite_integer(entry.text_json_bytes),
+                    sqlite_integer(entry.thinking_json_bytes)
                 ])
             })
             .or_say("recording a request")?;
@@ -651,8 +743,9 @@ impl Store {
     pub fn insert_compaction(&self, compaction: &CompactionRow) -> Result<(), String> {
         self.connection
             .prepare_cached(
-                "INSERT INTO compaction (record_uuid, session_id, agent_id, at_ms, trigger_kind, tokens_before, tokens_after, duration_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(record_uuid) DO NOTHING",
+                "INSERT INTO compaction (record_uuid, session_id, agent_id, at_ms, trigger_kind, tokens_before, tokens_after, duration_ms,
+                 transcript_file_id, byte_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(record_uuid) DO NOTHING",
             )
             .and_then(|mut statement| {
                 statement.execute(params![
@@ -663,11 +756,41 @@ impl Store {
                     compaction.trigger_kind,
                     compaction.tokens_before,
                     compaction.tokens_after,
-                    compaction.duration_ms
+                    compaction.duration_ms,
+                    compaction.transcript_file_id,
+                    sqlite_integer(compaction.byte_offset)
                 ])
             })
             .or_say("recording a compaction")?;
         Ok(())
+    }
+
+    pub fn insert_attachment(&self, attachment: &AttachmentRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO attachment (record_uuid, session_id, agent_id, at_ms, attachment_kind, rendered_role,
+                 rendered_json_bytes, transcript_file_id, byte_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(record_uuid) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    attachment.record_uuid,
+                    attachment.session_id,
+                    attachment.agent_id,
+                    attachment.at_ms,
+                    attachment.attachment_kind,
+                    attachment.rendered_role,
+                    sqlite_integer(attachment.rendered_json_bytes),
+                    attachment.transcript_file_id,
+                    sqlite_integer(attachment.byte_offset)
+                ])
+            })
+            .or_say("recording an attachment")?;
+        Ok(())
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
     }
 
     pub fn table_row_counts(&self) -> Result<Vec<(&'static str, u64)>, String> {

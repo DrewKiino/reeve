@@ -4,6 +4,8 @@ use rusqlite::types::Value as SqliteValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
 use serde_json::{json, Map, Number, Value};
 
+use crate::transcript_text::what_a_tool_call_did;
+
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
 const MILLISECONDS_PER_HOUR: i64 = 3_600_000;
 
@@ -159,6 +161,85 @@ impl Accounts {
             &tokens_by_hour_query("WHERE request.session_id = ?1"),
             params![session_id],
         )?;
+        let tokens_by_kind = self.rows(
+            "SELECT kind, COUNT(*) AS pieces,
+                    SUM(carried_tokens) AS carried_tokens,
+                    SUM(output_tokens) AS output_tokens,
+                    SUM(CASE WHEN agent_id = ?1 THEN carried_tokens + output_tokens ELSE 0 END) AS main_thread_tokens
+             FROM context_piece WHERE session_id = ?1
+             GROUP BY kind
+             ORDER BY SUM(carried_tokens + output_tokens) DESC",
+            params![session_id],
+        )?;
+        let tokens_by_tool = self.rows(
+            "WITH own AS (
+                SELECT tool_name,
+                       SUM(CASE WHEN kind = 'tool result' THEN carried_tokens ELSE 0 END) AS result_tokens,
+                       SUM(CASE WHEN kind = 'tool input' THEN carried_tokens + output_tokens ELSE 0 END) AS input_tokens
+                FROM context_piece WHERE session_id = ?1 AND tool_name IS NOT NULL GROUP BY tool_name
+             ), called AS (
+                SELECT tool_name, COUNT(*) AS calls FROM tool_call WHERE session_id = ?1 GROUP BY tool_name
+             ), round AS (
+                SELECT result_read_by_message_id AS message_id, COUNT(*) AS calls_in_round
+                FROM tool_call WHERE session_id = ?1 AND result_read_by_message_id IS NOT NULL
+                GROUP BY result_read_by_message_id
+             ), triggered AS (
+                SELECT tool_call.tool_name,
+                       SUM((request.input_tokens + request.cache_write_tokens + request.cache_read_tokens + request.output_tokens) * 1.0 / round.calls_in_round) AS triggered_tokens,
+                       SUM(1.0 / round.calls_in_round) AS triggered_requests
+                FROM tool_call
+                JOIN round ON round.message_id = tool_call.result_read_by_message_id
+                JOIN request ON request.message_id = tool_call.result_read_by_message_id
+                WHERE tool_call.session_id = ?1
+                GROUP BY tool_call.tool_name
+             )
+             SELECT called.tool_name, called.calls,
+                    COALESCE(own.result_tokens, 0) AS result_tokens,
+                    COALESCE(own.input_tokens, 0) AS input_tokens,
+                    COALESCE(triggered.triggered_tokens, 0) AS triggered_tokens,
+                    COALESCE(triggered.triggered_requests, 0) AS triggered_requests
+             FROM called LEFT JOIN own USING (tool_name) LEFT JOIN triggered USING (tool_name)
+             ORDER BY COALESCE(own.result_tokens, 0) + COALESCE(own.input_tokens, 0) DESC",
+            params![session_id],
+        )?;
+        let attachments = self.rows(
+            "SELECT detail AS attachment_kind, COUNT(*) AS times,
+                    SUM(carried_tokens) AS carried_tokens,
+                    AVG(entered_tokens) AS average_entered_tokens
+             FROM context_piece WHERE session_id = ?1 AND kind = 'attachment'
+             GROUP BY detail ORDER BY SUM(carried_tokens) DESC LIMIT 12",
+            params![session_id],
+        )?;
+        let mut costliest_tool_calls = self.rows(
+            "SELECT context_piece.tool_call_id, context_piece.tool_name,
+                    agent.is_main_thread, agent.description AS agent_description,
+                    SUM(context_piece.carried_tokens + context_piece.output_tokens) AS tokens,
+                    SUM(context_piece.entered_tokens) AS entered_tokens,
+                    MAX(context_piece.requests_carried) AS requests_carried,
+                    tool_call.called_ms,
+                    transcript_file.path AS transcript_path,
+                    tool_call.call_byte_offset
+             FROM context_piece
+             JOIN agent USING (agent_id)
+             JOIN tool_call USING (tool_call_id)
+             JOIN transcript_file ON transcript_file.transcript_file_id = tool_call.transcript_file_id
+             WHERE context_piece.session_id = ?1 AND context_piece.tool_call_id IS NOT NULL
+             GROUP BY context_piece.tool_call_id
+             ORDER BY tokens DESC LIMIT 25",
+            params![session_id],
+        )?;
+        for costly_tool_call in &mut costliest_tool_calls {
+            say_what_the_tool_call_did(costly_tool_call);
+        }
+        let attribution_check = self.one_row(
+            "SELECT COUNT(*) AS agents, SUM(contexts) AS contexts,
+                    SUM(prompt_tokens) AS prompt_tokens, SUM(attributed_prompt_tokens) AS attributed_prompt_tokens,
+                    SUM(output_tokens) AS output_tokens, SUM(attributed_output_tokens) AS attributed_output_tokens,
+                    SUM(shrinks_without_a_compaction) AS shrinks_without_a_compaction,
+                    SUM(growths_with_nothing_recorded) AS growths_with_nothing_recorded
+             FROM attribution_check WHERE session_id = ?1",
+            params![session_id],
+        )?;
         Ok(Some(json!({
             "session": session,
             "agents": agents,
@@ -167,6 +248,11 @@ impl Accounts {
             "main_thread_requests": main_thread_requests,
             "compactions": compactions,
             "hours": hours,
+            "tokens_by_kind": tokens_by_kind,
+            "tokens_by_tool": tokens_by_tool,
+            "attachments": attachments,
+            "costliest_tool_calls": costliest_tool_calls,
+            "attribution_check": attribution_check,
         })))
     }
 
@@ -229,6 +315,28 @@ fn row_as_object(column_names: &[String], row: &Row) -> rusqlite::Result<Value> 
         object.insert(column_name.clone(), json_value(row.get(column_position)?));
     }
     Ok(Value::Object(object))
+}
+
+fn say_what_the_tool_call_did(costly_tool_call: &mut Value) {
+    let Some(fields) = costly_tool_call.as_object_mut() else {
+        return;
+    };
+    let transcript_path = fields.remove("transcript_path");
+    let call_byte_offset = fields.remove("call_byte_offset");
+    let what_it_did = match (
+        transcript_path.as_ref().and_then(Value::as_str),
+        call_byte_offset.as_ref().and_then(Value::as_u64),
+        fields.get("tool_call_id").and_then(Value::as_str),
+    ) {
+        (Some(transcript_path), Some(call_byte_offset), Some(tool_call_id)) => {
+            what_a_tool_call_did(Path::new(transcript_path), call_byte_offset, tool_call_id)
+        }
+        _ => None,
+    };
+    fields.insert(
+        "what_it_did".to_owned(),
+        what_it_did.map_or(Value::Null, Value::String),
+    );
 }
 
 fn tokens_by_hour_query(request_filter: &str) -> String {

@@ -23,7 +23,17 @@ target/release/reeve serve
 
 `reeve serve` reads the new transcript lines, then shows the accounts as a website at `http://127.0.0.1:7333`. It answers only this machine. `--port` picks another port.
 
-The first page lists every session with its requests, tokens and cost at API prices. A session's page shows which agent spent what, how large the main thread's context was at each request, tokens per day, where the time went, and every tool it called. The button in the header reads whatever the transcripts have gained since the page loaded.
+The first page lists every session with its requests, tokens and cost at API prices. A session's page shows where the tokens went, which agent spent what, how large the main thread's context was at each request, tokens per day, where the time went, and every tool it called. The button in the header reads whatever the transcripts have gained since the page loaded.
+
+## Where the tokens went
+
+Every request sends the whole context again, so a piece of content costs tokens when it enters a context and at every later request until a compaction removes it. Reeve charges each request's prompt tokens to the pieces in the context at that moment, and each request's output tokens to what the model wrote, so every token of a session is counted once.
+
+A piece is a tool result, a tool call the model wrote, model thinking, a model reply, a message to the agent, something the harness attached, a compaction summary, or what a context starts with before any of those.
+
+The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their size in bytes, and pieces recorded before a context's first request are sized from the tokens per byte the agent measured elsewhere, so those two splits are estimates.
+
+The accounts are in tokens, split by input, cache write and cache read. The transcripts carry no prices.
 
 ## What the store holds
 
@@ -34,10 +44,14 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `session` | session, with its title and the harness's own cost and duration totals |
 | `agent` | main thread or subagent, with the tool call that started a subagent |
 | `request_attempt` | request sent to the model |
-| `request` | request the model answered, with its four token counts |
-| `tool_call` | tool call, with when it was called and when its result came back |
+| `request` | request the model answered, with its token counts |
+| `tool_call` | tool call, with when it was called, when its result came back, and the request that first read the result |
 | `prompt` | message sent to an agent that is not a tool result |
+| `attachment` | thing the harness attached to a context |
 | `compaction` | compaction, with the tokens before and after |
+| `context_piece` | piece of content in a context, with its size and how many requests it stayed for |
+| `context_piece_spend` | piece and model, with the prompt tokens charged to it |
+| `attribution_check` | agent, with its token totals beside what was charged to pieces |
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
 

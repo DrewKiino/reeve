@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::attribution::attribute_agent;
 use crate::parse::{parse_transcript_file, RecordHandling};
 use crate::store::Store;
 use crate::transcript_files::transcript_files_under;
@@ -41,6 +42,14 @@ pub fn read_new_transcript_lines(
             Ok(file_outcome) => {
                 if file_outcome.lines_added > 0 {
                     run.files_with_new_lines += 1;
+                    if let Err(failure) = attribute_agent(
+                        store,
+                        &transcript_file.session_id,
+                        &transcript_file.agent_id,
+                    ) {
+                        run.files_that_failed += 1;
+                        eprintln!("reeve: {failure}");
+                    }
                 }
                 if file_outcome.was_read_again_from_its_first_line {
                     run.files_read_again_from_their_first_line += 1;

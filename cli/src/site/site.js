@@ -40,7 +40,19 @@ const SESSION_COLUMNS = [
 ];
 
 const overviewView = { overview: null, sortKey: 'tokens', isDescending: true, filterText: '', showsEverySession: false };
-const sessionView = { account: null, showsEveryAgent: false, showsEveryTool: false };
+const sessionView = { account: null, everyRowShownFor: new Set() };
+
+const PIECE_KINDS = new Map([
+  ['start of context', { name: 'System prompt and tool definitions', detail: 'what every context starts with, before any work' }],
+  ['tool result', { name: 'Tool results', detail: 'what tools returned' }],
+  ['attachment', { name: 'Harness attachments', detail: 'skill lists, instructions, MCP notes and reminders the harness adds' }],
+  ['model thinking', { name: 'Model thinking', detail: 'written once, then read again like everything else' }],
+  ['tool input', { name: 'Tool calls the model wrote', detail: 'commands, edits and other tool inputs' }],
+  ['compaction summary', { name: 'Compaction summaries', detail: 'what a compaction leaves in place of the old context' }],
+  ['prompt', { name: 'Messages to the agent', detail: 'yours, notices from the harness, and briefs to subagents' }],
+  ['model text', { name: 'Model replies', detail: 'the text the model wrote to you' }],
+  ['not recorded', { name: 'Not recorded', detail: 'context growth the transcript shows no content for' }],
+]);
 let contextChartOnPage = null;
 
 function escapeHtml(text) {
@@ -448,6 +460,117 @@ function toolsTable(tools, showsEveryTool) {
     ${tools.length > shownTools.length ? showAllButton('tools', tools.length, 'tools') : ''}`;
 }
 
+function tokensByKindTable(tokensByKind, sessionTokens) {
+  const largestKindTokens = Math.max(1, ...tokensByKind.map((kind) => kind.carried_tokens + kind.output_tokens));
+  const kindRows = tokensByKind
+    .map((kind) => {
+      const kindTokens = kind.carried_tokens + kind.output_tokens;
+      const { name, detail } = PIECE_KINDS.get(kind.kind) ?? { name: kind.kind, detail: '' };
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(name)}</div><div class="row-detail">${escapeHtml(detail)}</div></td>
+        <td class="meter-cell">${meter('neutral', kindTokens, largestKindTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(kindTokens))}</td>
+        <td class="number">${escapeHtml(formatShare(kindTokens, sessionTokens))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr><th>What was in the context</th><th colspan="2">Tokens</th><th class="number">Share of the session</th></tr></thead>
+      <tbody>${kindRows}</tbody>
+    </table></div>`;
+}
+
+function tokensByToolTable(tokensByTool, sessionTokens, showsEveryTool) {
+  const largestOwnTokens = Math.max(1, ...tokensByTool.map((tool) => tool.result_tokens + tool.input_tokens));
+  const shownTools = showsEveryTool ? tokensByTool : tokensByTool.slice(0, ROWS_SHOWN_BEFORE_SHOW_ALL);
+  const toolRows = shownTools
+    .map((tool) => {
+      const ownTokens = tool.result_tokens + tool.input_tokens;
+      const { name, detail } = toolName({ ...tool, main_thread_calls: tool.calls, waits_on_the_person: false });
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(name)}</div>${detail ? `<div class="row-detail">${escapeHtml(detail)}</div>` : ''}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(tool.calls))}</td>
+        <td class="meter-cell">${meter('neutral', ownTokens, largestOwnTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(ownTokens))}</td>
+        <td class="number">${escapeHtml(formatShare(ownTokens, sessionTokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(tool.result_tokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(tool.input_tokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(tool.triggered_tokens))}</td>
+        <td class="number">${escapeHtml(formatShare(tool.triggered_tokens, sessionTokens))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Tool</th><th class="number">Calls</th><th colspan="2">Its results and calls</th><th class="number">Share</th>
+        <th class="number">Results</th><th class="number">Calls written</th>
+        <th class="number">Requests it set off</th><th class="number">Share</th>
+      </tr></thead>
+      <tbody>${toolRows}</tbody>
+    </table></div>
+    ${tokensByTool.length > shownTools.length ? showAllButton('tools by tokens', tokensByTool.length, 'tools') : ''}`;
+}
+
+function costliestToolCallsTable(costliestToolCalls, showsEveryCall) {
+  const shownCalls = showsEveryCall ? costliestToolCalls : costliestToolCalls.slice(0, 10);
+  const callRows = shownCalls
+    .map((call) => {
+      const { name } = toolName({ ...call, calls: 1, main_thread_calls: 1, waits_on_the_person: false });
+      const agent = call.is_main_thread ? 'Main thread' : call.agent_description || 'Subagent';
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(name)}</div><div class="row-detail">${escapeHtml(call.what_it_did ?? 'no description in the transcript')}</div></td>
+        <td>${escapeHtml(agent)}</td>
+        <td class="number">${escapeHtml(formatMoment(call.called_ms))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(call.entered_tokens))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(call.requests_carried))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(call.tokens))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Tool call</th><th>Agent</th><th class="number">Called</th><th class="number">Size in the context</th>
+        <th class="number">Requests it stayed for</th><th class="number">Tokens in all</th>
+      </tr></thead>
+      <tbody>${callRows}</tbody>
+    </table></div>
+    ${costliestToolCalls.length > shownCalls.length ? showAllButton('costliest tool calls', costliestToolCalls.length, 'tool calls') : ''}`;
+}
+
+function attachmentsTable(attachments) {
+  const attachmentRows = attachments
+    .map(
+      (attachment) => `<tr>
+        <td>${escapeHtml((attachment.attachment_kind ?? 'no kind').replaceAll('_', ' '))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(attachment.times))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(attachment.average_entered_tokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(attachment.carried_tokens))}</td>
+      </tr>`,
+    )
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr><th>Attachment</th><th class="number">Times attached</th><th class="number">Average size</th><th class="number">Tokens in all</th></tr></thead>
+      <tbody>${attachmentRows}</tbody>
+    </table></div>`;
+}
+
+function whereTheTokensWent(account, view) {
+  const { tokens_by_kind: tokensByKind, tokens_by_tool: tokensByTool, costliest_tool_calls: costliestToolCalls, attachments } = account;
+  if (tokensByKind.length === 0) {
+    return '<p class="page-note">No requests in this session to account for.</p>';
+  }
+  const sessionTokens = tokensByKind.reduce((sum, kind) => sum + kind.carried_tokens + kind.output_tokens, 0);
+  return `${tokensByKindTable(tokensByKind, sessionTokens)}
+    <h3 class="card-subtitle">By tool</h3>
+    <p class="card-detail">Its results and calls is what the tool itself put in the context. Requests it set off is the size of the requests made because the tool returned, which read the whole context again, so that column overlaps the others.</p>
+    ${tokensByToolTable(tokensByTool, sessionTokens, view.everyRowShownFor.has('tools by tokens'))}
+    <h3 class="card-subtitle">The costliest single tool calls</h3>
+    ${costliestToolCallsTable(costliestToolCalls, view.everyRowShownFor.has('costliest tool calls'))}
+    <h3 class="card-subtitle">What the harness attached</h3>
+    <p class="card-detail">Sizes at the start of a context are estimated from the tokens per byte this session measured elsewhere.</p>
+    ${attachmentsTable(attachments)}`;
+}
+
 function whereTheTimeWent(session, time) {
   const fromTimestamps = statTiles([
     { label: 'Main thread, model working', value: formatDuration(time.main_thread_model_ms) },
@@ -484,7 +607,12 @@ function sessionPage(account, view, chartWidth) {
       <p class="page-detail">${escapeHtml(projectName(session))}, ${escapeHtml(formatMoment(session.first_record_ms))} to ${escapeHtml(formatMoment(session.last_record_ms))}</p>
     </div>
     ${headline}
-    ${card('Who spent it', 'Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.showsEveryAgent))}
+    ${card(
+      'Where the tokens went',
+      'Content costs tokens once when it enters a context and again at every later request, until a compaction removes it. Every token the session sent or received is counted once here, under the content it belongs to.',
+      whereTheTokensWent(account, view),
+    )}
+    ${card('Who spent it', 'Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.everyRowShownFor.has('agents')))}
     ${card(
       'How large the main thread context was at each request',
       `Each step along the bottom is one request, so the filled area is everything the main thread sent to the model. ${formatWholeNumber(compactions.length)} compactions cut the context back down.`,
@@ -492,7 +620,7 @@ function sessionPage(account, view, chartWidth) {
     )}
     ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
     ${card('Where the time went', 'The two sets of figures are measured differently and do not add up to each other yet.', whereTheTimeWent(session, time))}
-    ${card('Tools', 'Every tool called in the session, by the main thread and by subagents.', toolsTable(tools, view.showsEveryTool))}`;
+    ${card('Tools, by time', 'Every tool called in the session, by the main thread and by subagents, and how long each took to return.', toolsTable(tools, view.everyRowShownFor.has('tools')))}`;
 }
 
 function sessionRow(session) {
@@ -612,8 +740,7 @@ async function showCurrentPage() {
     if (sessionRoute) {
       if (!sessionView.account || sessionView.account.session.session_id !== sessionRoute[1]) {
         showNote('Reading the accounts for this session');
-        sessionView.showsEveryAgent = false;
-        sessionView.showsEveryTool = false;
+        sessionView.everyRowShownFor.clear();
       }
       sessionView.account = await readJson(`/api/session/${sessionRoute[1]}`);
       drawSession();
@@ -725,8 +852,7 @@ function onClick(event) {
       drawSessionsTable();
       return;
     }
-    sessionView.showsEveryAgent ||= showAll.dataset.showAll === 'agents';
-    sessionView.showsEveryTool ||= showAll.dataset.showAll === 'tools';
+    sessionView.everyRowShownFor.add(showAll.dataset.showAll);
     drawSession();
     return;
   }
