@@ -105,6 +105,15 @@ An eighth test ran the batching line on a second agent, "Recon: planner list and
 
 The line did on this agent what it did on the first: 54% fewer tokens against 55%, 18 requests against 17, and every run below every stock run. The places cited are again within the range of the stock runs, 71 to 93% against 79 to 89%. All six wrong verdicts held when checked by hand. The prompts are in `planner/` in the run folder.
 
+A ninth test put a substitute in place of the harness's own tool for launching agents. A main session was started with the Agent tool disallowed and one MCP tool, `launch_agent`, that starts a reader from the command line with none of the session's context, adds the batching line and hands back its report. The session was told only to launch Explore agents in parallel for the two briefs of the earlier tests. It called the substitute for both without being told to. Each call blocked for more than three minutes and returned.
+
+| Reader | Inside the original session | Through the substitute, two runs |
+|---|---|---|
+| style and layout call | 10.6M tokens, 55 requests, starts at 65.8K | 1.3M and 1.6M tokens, 15 requests each, starts at 5.8K |
+| planner list and checks | 9.7M tokens, 53 requests, starts at 65.3K | 1.7M and 2.5M tokens, 14 and 20 requests, starts at 5.6K |
+
+The main session made three requests and used 121K and 124K tokens. In the first run the two calls were sent in one turn and ran one after the other, 410 seconds in all: the harness overlaps an MCP tool's calls only when the tool is marked read only. With `readOnlyHint` set they ran together, 243 seconds. The main session here was itself started with none of the usual context, and these reports were not graded. The substitute is `shim/` in the run folder.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
