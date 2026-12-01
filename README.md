@@ -17,6 +17,14 @@ A second `reeve parse` reads only the lines added since the first. `reeve parse 
 
 `--store FILE` keeps the store somewhere else.
 
+```
+target/release/reeve serve
+```
+
+`reeve serve` reads the new transcript lines, then shows the accounts as a website at `http://127.0.0.1:7333`. It answers only this machine. `--port` picks another port.
+
+The first page lists every session with its requests, tokens and cost at API prices. A session's page shows which agent spent what, how large the main thread's context was at each request, tokens per day, where the time went, and every tool it called. The button in the header reads whatever the transcripts have gained since the page loaded.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.

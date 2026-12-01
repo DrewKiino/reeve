@@ -1,0 +1,261 @@
+use std::path::Path;
+
+use rusqlite::types::Value as SqliteValue;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
+use serde_json::{json, Map, Number, Value};
+
+const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
+const MILLISECONDS_PER_HOUR: i64 = 3_600_000;
+
+pub struct Accounts {
+    connection: Connection,
+}
+
+impl Accounts {
+    pub fn open(store_path: &Path) -> Result<Accounts, String> {
+        Connection::open_with_flags(store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map(|connection| Accounts { connection })
+            .map_err(|error| {
+                format!(
+                    "{} cannot be opened for reading: {error}",
+                    store_path.display()
+                )
+            })
+    }
+
+    pub fn overview(&self) -> Result<Value, String> {
+        let totals = self.one_row(
+            "SELECT
+                (SELECT COUNT(*) FROM session) AS sessions,
+                (SELECT COUNT(*) FROM agent WHERE is_main_thread = 0) AS subagents,
+                (SELECT COUNT(*) FROM session WHERE harness_cost_usd IS NOT NULL) AS sessions_with_a_harness_cost,
+                (SELECT SUM(harness_cost_usd) FROM session) AS harness_cost_usd,
+                COUNT(*) AS requests,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens
+             FROM request",
+            [],
+        )?;
+        let sessions = self.rows(
+            "SELECT
+                session.session_id,
+                session.project_folder,
+                session.working_directory,
+                COALESCE(session.custom_title, session.generated_title) AS title,
+                session.first_record_ms,
+                session.last_record_ms,
+                session.harness_cost_usd,
+                COALESCE(spend.requests, 0) AS requests,
+                COALESCE(spend.input_tokens, 0) AS input_tokens,
+                COALESCE(spend.output_tokens, 0) AS output_tokens,
+                COALESCE(spend.cache_write_tokens, 0) AS cache_write_tokens,
+                COALESCE(spend.cache_read_tokens, 0) AS cache_read_tokens,
+                COALESCE(helpers.subagents, 0) AS subagents
+             FROM session
+             LEFT JOIN (
+                SELECT session_id, COUNT(*) AS requests, SUM(input_tokens) AS input_tokens,
+                       SUM(output_tokens) AS output_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+                       SUM(cache_read_tokens) AS cache_read_tokens
+                FROM request GROUP BY session_id
+             ) AS spend USING (session_id)
+             LEFT JOIN (
+                SELECT session_id, COUNT(*) AS subagents FROM agent WHERE is_main_thread = 0 GROUP BY session_id
+             ) AS helpers USING (session_id)
+             ORDER BY session.last_record_ms DESC",
+            [],
+        )?;
+        let hours = self.rows(&tokens_by_hour_query(""), [])?;
+        Ok(json!({ "totals": totals, "sessions": sessions, "hours": hours }))
+    }
+
+    pub fn session(&self, session_id: &str) -> Result<Option<Value>, String> {
+        let Some(session) = self.optional_row(
+            "SELECT session_id, project_folder, custom_title, generated_title, working_directory,
+                    first_record_ms, last_record_ms, harness_cost_usd, harness_total_duration_ms,
+                    harness_model_duration_ms, harness_tool_duration_ms
+             FROM session WHERE session_id = ?1",
+            params![session_id],
+        )?
+        else {
+            return Ok(None);
+        };
+        let agents = self.rows(
+            "SELECT
+                agent.agent_id,
+                agent.is_main_thread,
+                agent.agent_type,
+                agent.description,
+                agent.requested_model,
+                agent.effort,
+                COUNT(request.message_id) AS requests,
+                COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(request.cache_write_tokens), 0) AS cache_write_tokens,
+                COALESCE(SUM(request.cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(MAX(request.input_tokens + request.cache_write_tokens + request.cache_read_tokens), 0) AS largest_context_tokens,
+                MIN(request.first_entry_ms) AS first_request_ms,
+                MAX(request.last_entry_ms) AS last_request_ms,
+                COALESCE(SUM(request.last_entry_ms - request_attempt.started_ms), 0) AS model_ms
+             FROM agent
+             LEFT JOIN request ON request.agent_id = agent.agent_id
+             LEFT JOIN request_attempt ON request_attempt.request_ref = request.request_ref
+             WHERE agent.session_id = ?1
+             GROUP BY agent.agent_id
+             ORDER BY SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) DESC",
+            params![session_id],
+        )?;
+        let tools = self.rows(
+            &format!(
+                "SELECT
+                    tool_call.tool_name,
+                    tool_call.tool_name IN {TOOLS_THAT_WAIT_ON_THE_PERSON} AS waits_on_the_person,
+                    COUNT(*) AS calls,
+                    SUM(agent.is_main_thread) AS main_thread_calls,
+                    COALESCE(SUM(tool_call.returned_ms - tool_call.called_ms), 0) AS waited_ms,
+                    COALESCE(SUM(tool_call.input_json_bytes), 0) AS input_json_bytes,
+                    COALESCE(SUM(tool_call.result_json_bytes), 0) AS result_json_bytes,
+                    COALESCE(SUM(tool_call.is_error), 0) AS errors,
+                    SUM(tool_call.returned_ms IS NULL) AS calls_without_a_result
+                 FROM tool_call JOIN agent USING (agent_id)
+                 WHERE tool_call.session_id = ?1
+                 GROUP BY tool_call.tool_name
+                 ORDER BY calls DESC"
+            ),
+            params![session_id],
+        )?;
+        let time = self.one_row(
+            &format!(
+                "SELECT
+                    (SELECT COALESCE(SUM(request.last_entry_ms - request_attempt.started_ms), 0)
+                     FROM request JOIN request_attempt USING (request_ref)
+                     WHERE request.session_id = ?1 AND request.agent_id = ?1) AS main_thread_model_ms,
+                    (SELECT COALESCE(SUM(request.last_entry_ms - request_attempt.started_ms), 0)
+                     FROM request JOIN request_attempt USING (request_ref)
+                     WHERE request.session_id = ?1 AND request.agent_id <> ?1) AS subagent_model_ms,
+                    (SELECT COALESCE(SUM(returned_ms - called_ms), 0) FROM tool_call
+                     WHERE agent_id = ?1 AND tool_name NOT IN {TOOLS_THAT_WAIT_ON_THE_PERSON}) AS main_thread_tool_ms,
+                    (SELECT COALESCE(SUM(returned_ms - called_ms), 0) FROM tool_call
+                     WHERE agent_id = ?1 AND tool_name IN {TOOLS_THAT_WAIT_ON_THE_PERSON}) AS main_thread_waiting_on_the_person_ms,
+                    (SELECT COALESCE(SUM(duration_ms), 0) FROM compaction WHERE agent_id = ?1) AS main_thread_compaction_ms,
+                    (SELECT COUNT(*) FROM request_attempt WHERE session_id = ?1) AS request_attempts,
+                    (SELECT COUNT(*) FROM request WHERE session_id = ?1) AS requests,
+                    (SELECT COUNT(*) FROM prompt WHERE agent_id = ?1 AND is_meta = 0 AND is_compact_summary = 0) AS main_thread_prompts"
+            ),
+            params![session_id],
+        )?;
+        let main_thread_requests = self.columns(
+            "SELECT first_entry_ms, input_tokens + cache_write_tokens + cache_read_tokens AS context_tokens, output_tokens
+             FROM request WHERE agent_id = ?1 ORDER BY first_entry_ms",
+            params![session_id],
+        )?;
+        let compactions = self.rows(
+            "SELECT at_ms, trigger_kind, tokens_before, tokens_after, duration_ms
+             FROM compaction WHERE agent_id = ?1 ORDER BY at_ms",
+            params![session_id],
+        )?;
+        let hours = self.rows(
+            &tokens_by_hour_query("WHERE request.session_id = ?1"),
+            params![session_id],
+        )?;
+        Ok(Some(json!({
+            "session": session,
+            "agents": agents,
+            "tools": tools,
+            "time": time,
+            "main_thread_requests": main_thread_requests,
+            "compactions": compactions,
+            "hours": hours,
+        })))
+    }
+
+    fn rows(&self, query: &str, query_params: impl Params) -> Result<Vec<Value>, String> {
+        let mut statement = self.connection.prepare(query).map_err(describe_failure)?;
+        let column_names = column_names_of(&statement);
+        let rows = statement
+            .query_map(query_params, |row| row_as_object(&column_names, row))
+            .map_err(describe_failure)?;
+        rows.collect::<rusqlite::Result<Vec<Value>>>()
+            .map_err(describe_failure)
+    }
+
+    fn columns(&self, query: &str, query_params: impl Params) -> Result<Value, String> {
+        let mut statement = self.connection.prepare(query).map_err(describe_failure)?;
+        let column_names = column_names_of(&statement);
+        let mut values_by_column: Vec<Vec<Value>> = vec![Vec::new(); column_names.len()];
+        let mut rows = statement.query(query_params).map_err(describe_failure)?;
+        while let Some(row) = rows.next().map_err(describe_failure)? {
+            for (column_position, column_values) in values_by_column.iter_mut().enumerate() {
+                column_values.push(json_value(
+                    row.get(column_position).map_err(describe_failure)?,
+                ));
+            }
+        }
+        Ok(Value::Object(
+            column_names
+                .into_iter()
+                .zip(values_by_column.into_iter().map(Value::Array))
+                .collect(),
+        ))
+    }
+
+    fn one_row(&self, query: &str, query_params: impl Params) -> Result<Value, String> {
+        self.optional_row(query, query_params)
+            .map(|row| row.unwrap_or(Value::Null))
+    }
+
+    fn optional_row(
+        &self,
+        query: &str,
+        query_params: impl Params,
+    ) -> Result<Option<Value>, String> {
+        let mut statement = self.connection.prepare(query).map_err(describe_failure)?;
+        let column_names = column_names_of(&statement);
+        statement
+            .query_row(query_params, |row| row_as_object(&column_names, row))
+            .optional()
+            .map_err(describe_failure)
+    }
+}
+
+fn column_names_of(statement: &Statement) -> Vec<String> {
+    statement.column_names().map(str::to_owned).collect()
+}
+
+fn row_as_object(column_names: &[String], row: &Row) -> rusqlite::Result<Value> {
+    let mut object = Map::with_capacity(column_names.len());
+    for (column_position, column_name) in column_names.iter().enumerate() {
+        object.insert(column_name.clone(), json_value(row.get(column_position)?));
+    }
+    Ok(Value::Object(object))
+}
+
+fn tokens_by_hour_query(request_filter: &str) -> String {
+    format!(
+        "SELECT
+            request.first_entry_ms / {MILLISECONDS_PER_HOUR} AS hours_since_1970,
+            SUM(CASE WHEN agent.is_main_thread = 1 THEN 1 ELSE 0 END) AS main_thread_requests,
+            SUM(CASE WHEN agent.is_main_thread = 0 THEN 1 ELSE 0 END) AS subagent_requests,
+            SUM(CASE WHEN agent.is_main_thread = 1 THEN request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens ELSE 0 END) AS main_thread_tokens,
+            SUM(CASE WHEN agent.is_main_thread = 0 THEN request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens ELSE 0 END) AS subagent_tokens
+         FROM request JOIN agent USING (agent_id)
+         {request_filter}
+         GROUP BY hours_since_1970
+         ORDER BY hours_since_1970"
+    )
+}
+
+fn json_value(sqlite_value: SqliteValue) -> Value {
+    match sqlite_value {
+        SqliteValue::Null => Value::Null,
+        SqliteValue::Integer(integer) => Value::Number(integer.into()),
+        SqliteValue::Real(real) => Number::from_f64(real).map_or(Value::Null, Value::Number),
+        SqliteValue::Text(text) => Value::String(text),
+        SqliteValue::Blob(_) => Value::Null,
+    }
+}
+
+fn describe_failure(error: rusqlite::Error) -> String {
+    format!("the store could not answer a question: {error}")
+}

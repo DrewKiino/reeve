@@ -1,0 +1,773 @@
+'use strict';
+
+const MILLISECONDS_PER_HOUR = 3600000;
+const MILLISECONDS_PER_MINUTE = 60000;
+const ROWS_SHOWN_BEFORE_SHOW_ALL = 15;
+const SESSIONS_SHOWN_BEFORE_SHOW_ALL = 100;
+const CARD_SIDE_PADDING = 24;
+const NARROWEST_CHART = 320;
+const COLUMN_MAX_WIDTH = 24;
+const SURFACE_GAP = 2;
+const COLUMN_CORNER_RADIUS = 4;
+const AXIS_LABEL_MIN_SPACING = 64;
+const FIRST_REQUEST_OF_DAY_LABEL_MIN_SPACING = 44;
+const CHART_HEIGHT = 240;
+const PLOT_MARGIN = { left: 52, right: 12, top: 8, bottom: 26 };
+const TOOLTIP_OFFSET = 14;
+const MCP_TOOL_NAME = /^mcp__(.+?)__(.+)$/;
+const SESSION_ROUTE = /^#\/session\/([0-9a-f-]+)$/i;
+
+const wholeNumberFormat = new Intl.NumberFormat('en-US');
+const compactNumberFormat = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3 });
+const dollarFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+const percentFormat = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 });
+const dayFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
+const momentFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+const pageElement = document.getElementById('page');
+const tooltipElement = document.getElementById('tooltip');
+const readNewLinesButton = document.getElementById('read-new-lines');
+const readStatusElement = document.getElementById('read-status');
+
+const SESSION_COLUMNS = [
+  { key: 'title', label: 'Session', isNumber: false },
+  { key: 'project', label: 'Project', isNumber: false },
+  { key: 'last_record_ms', label: 'Last active', isNumber: true },
+  { key: 'requests', label: 'Requests', isNumber: true },
+  { key: 'subagents', label: 'Subagents', isNumber: true },
+  { key: 'tokens', label: 'Tokens through the model', isNumber: true },
+  { key: 'harness_cost_usd', label: 'Cost at API prices', isNumber: true },
+];
+
+const overviewView = { overview: null, sortKey: 'tokens', isDescending: true, filterText: '', showsEverySession: false };
+const sessionView = { account: null, showsEveryAgent: false, showsEveryTool: false };
+let contextChartOnPage = null;
+
+function escapeHtml(text) {
+  return String(text)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+function formatWholeNumber(number) {
+  return wholeNumberFormat.format(number ?? 0);
+}
+
+function formatCompactNumber(number) {
+  return compactNumberFormat.format(number ?? 0);
+}
+
+function formatDollars(dollars) {
+  return dollars == null ? 'not recorded' : dollarFormat.format(dollars);
+}
+
+function formatShare(part, whole) {
+  return whole > 0 ? percentFormat.format(part / whole) : percentFormat.format(0);
+}
+
+function formatDuration(milliseconds) {
+  if (milliseconds == null) {
+    return 'not recorded';
+  }
+  if (milliseconds >= MILLISECONDS_PER_HOUR) {
+    return `${(milliseconds / MILLISECONDS_PER_HOUR).toFixed(1)} h`;
+  }
+  if (milliseconds >= MILLISECONDS_PER_MINUTE) {
+    return `${Math.round(milliseconds / MILLISECONDS_PER_MINUTE)} min`;
+  }
+  return `${(milliseconds / 1000).toFixed(1)} s`;
+}
+
+function formatBytes(bytes) {
+  if (bytes >= 1048576) {
+    return `${(bytes / 1048576).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatMoment(unixMilliseconds) {
+  return unixMilliseconds == null ? 'not recorded' : momentFormat.format(new Date(unixMilliseconds));
+}
+
+function formatDay(unixMilliseconds) {
+  return dayFormat.format(new Date(unixMilliseconds));
+}
+
+function pixels(length) {
+  return Math.round(length * 10) / 10;
+}
+
+function tokensThroughTheModel(spend) {
+  return spend.input_tokens + spend.output_tokens + spend.cache_write_tokens + spend.cache_read_tokens;
+}
+
+function sessionTitle(session) {
+  return session.custom_title || session.generated_title || session.title || 'Untitled session';
+}
+
+function projectName(session) {
+  const workingDirectory = session.working_directory;
+  if (workingDirectory) {
+    return workingDirectory.split('/').filter(Boolean).pop() || workingDirectory;
+  }
+  return session.project_folder;
+}
+
+function chartWidthOnPage() {
+  const pageWidth = pageElement.clientWidth || 1168;
+  return Math.max(NARROWEST_CHART, pageWidth - 2 * CARD_SIDE_PADDING - 2 * CARD_SIDE_PADDING);
+}
+
+function statTiles(tiles) {
+  const tileMarkup = tiles
+    .map(
+      (tile) => `<div class="stat-tile">
+        <div class="stat-label">${escapeHtml(tile.label)}</div>
+        <div class="stat-value">${escapeHtml(tile.value)}</div>
+        ${tile.note ? `<div class="stat-note">${escapeHtml(tile.note)}</div>` : ''}
+      </div>`,
+    )
+    .join('');
+  return `<div class="stat-tiles">${tileMarkup}</div>`;
+}
+
+function card(title, detail, body) {
+  return `<section class="card">
+    <h2 class="card-title">${escapeHtml(title)}</h2>
+    <p class="card-detail">${escapeHtml(detail)}</p>
+    ${body}
+  </section>`;
+}
+
+function axisTicks(largestValue) {
+  if (largestValue <= 0) {
+    return [0, 1];
+  }
+  const roughStep = largestValue / 4;
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const step = [1, 2, 5, 10].map((multiple) => multiple * magnitude).find((candidate) => candidate >= roughStep);
+  const ticks = [0];
+  while (ticks[ticks.length - 1] < largestValue) {
+    ticks.push(ticks.length * step);
+  }
+  return ticks;
+}
+
+function plotArea(chartWidth) {
+  return {
+    left: PLOT_MARGIN.left,
+    top: PLOT_MARGIN.top,
+    width: chartWidth - PLOT_MARGIN.left - PLOT_MARGIN.right,
+    height: CHART_HEIGHT - PLOT_MARGIN.top - PLOT_MARGIN.bottom,
+    baseline: CHART_HEIGHT - PLOT_MARGIN.bottom,
+  };
+}
+
+function valueAxis(plot, ticks) {
+  const largestTick = ticks[ticks.length - 1];
+  return ticks
+    .map((tick) => {
+      const y = pixels(plot.baseline - (tick / largestTick) * plot.height);
+      const lineClass = tick === 0 ? 'baseline' : 'gridline';
+      return `<line class="${lineClass}" x1="${plot.left}" x2="${plot.left + plot.width}" y1="${y}" y2="${y}"></line>
+        <text x="${plot.left - 8}" y="${y + 4}" text-anchor="end">${escapeHtml(formatCompactNumber(tick))}</text>`;
+    })
+    .join('');
+}
+
+function tokensByLocalDay(hours) {
+  const dayByStart = new Map();
+  for (const hour of hours) {
+    const hourStart = new Date(hour.hours_since_1970 * MILLISECONDS_PER_HOUR);
+    const dayStart = new Date(hourStart.getFullYear(), hourStart.getMonth(), hourStart.getDate()).getTime();
+    const day = dayByStart.get(dayStart) ?? {
+      dayStart,
+      main_thread_tokens: 0,
+      subagent_tokens: 0,
+      main_thread_requests: 0,
+      subagent_requests: 0,
+    };
+    day.main_thread_tokens += hour.main_thread_tokens;
+    day.subagent_tokens += hour.subagent_tokens;
+    day.main_thread_requests += hour.main_thread_requests;
+    day.subagent_requests += hour.subagent_requests;
+    dayByStart.set(dayStart, day);
+  }
+  if (dayByStart.size === 0) {
+    return [];
+  }
+  const dayStarts = [...dayByStart.keys()];
+  const lastDayStart = Math.max(...dayStarts);
+  const days = [];
+  for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
+    const dayStart = cursor.getTime();
+    days.push(
+      dayByStart.get(dayStart) ?? {
+        dayStart,
+        main_thread_tokens: 0,
+        subagent_tokens: 0,
+        main_thread_requests: 0,
+        subagent_requests: 0,
+      },
+    );
+  }
+  return days;
+}
+
+function columnShape(x, y, width, height, cornerRadius) {
+  const radius = Math.max(0, Math.min(cornerRadius, height, width / 2));
+  const right = x + width;
+  const bottom = y + height;
+  return `M${pixels(x)},${pixels(bottom)}V${pixels(y + radius)}Q${pixels(x)},${pixels(y)} ${pixels(x + radius)},${pixels(y)}H${pixels(right - radius)}Q${pixels(right)},${pixels(y)} ${pixels(right)},${pixels(y + radius)}V${pixels(bottom)}Z`;
+}
+
+function seriesLegend() {
+  return `<ul class="legend">
+    <li><span class="swatch main-thread"></span>Main thread</li>
+    <li><span class="swatch subagents"></span>Subagents</li>
+  </ul>`;
+}
+
+function tokensPerDayChart(hours, chartWidth) {
+  const days = tokensByLocalDay(hours);
+  if (days.length === 0) {
+    return '<p class="page-note">No requests in the store for this yet.</p>';
+  }
+  const plot = plotArea(chartWidth);
+  const ticks = axisTicks(Math.max(...days.map((day) => day.main_thread_tokens + day.subagent_tokens)));
+  const largestTick = ticks[ticks.length - 1];
+  const bandWidth = plot.width / days.length;
+  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
+  const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(1, Math.floor(plot.width / AXIS_LABEL_MIN_SPACING))));
+  const columns = days
+    .map((day, dayPosition) => {
+      const bandLeft = plot.left + dayPosition * bandWidth;
+      const columnLeft = bandLeft + (bandWidth - columnWidth) / 2;
+      const mainThreadHeight = (day.main_thread_tokens / largestTick) * plot.height;
+      const subagentHeight = (day.subagent_tokens / largestTick) * plot.height;
+      const gapBetweenSegments = mainThreadHeight > 0 && subagentHeight > SURFACE_GAP ? SURFACE_GAP : 0;
+      const mainThreadTop = plot.baseline - mainThreadHeight;
+      const mainThreadCorner = subagentHeight > 0 ? 0 : COLUMN_CORNER_RADIUS;
+      const mainThreadColumn =
+        mainThreadHeight > 0
+          ? `<path class="column main-thread" d="${columnShape(columnLeft, mainThreadTop, columnWidth, mainThreadHeight, mainThreadCorner)}"></path>`
+          : '';
+      const subagentColumn =
+        subagentHeight > 0
+          ? `<path class="column subagents" d="${columnShape(columnLeft, mainThreadTop - subagentHeight, columnWidth, subagentHeight - gapBetweenSegments, COLUMN_CORNER_RADIUS)}"></path>`
+          : '';
+      const dayLabel =
+        dayPosition % labelEvery === 0
+          ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
+          : '';
+      const tip = [
+        formatDay(day.dayStart),
+        `Main thread ${formatCompactNumber(day.main_thread_tokens)} tokens in ${formatWholeNumber(day.main_thread_requests)} requests`,
+        `Subagents ${formatCompactNumber(day.subagent_tokens)} tokens in ${formatWholeNumber(day.subagent_requests)} requests`,
+      ].join('\n');
+      return `${mainThreadColumn}${subagentColumn}${dayLabel}
+        <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
+    })
+    .join('');
+  const tableRows = days
+    .map(
+      (day) => `<tr>
+        <td>${escapeHtml(formatDay(day.dayStart))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(day.main_thread_tokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(day.subagent_tokens))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(day.main_thread_requests + day.subagent_requests))}</td>
+      </tr>`,
+    )
+    .join('');
+  return `${seriesLegend()}
+    <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens through the model per day, main thread and subagents">
+      ${valueAxis(plot, ticks)}${columns}
+    </svg>
+    <details class="table-view">
+      <summary>Show as a table</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Day</th><th class="number">Main thread tokens</th><th class="number">Subagent tokens</th><th class="number">Requests</th></tr></thead>
+        <tbody>${tableRows}</tbody>
+      </table></div>
+    </details>`;
+}
+
+function contextChart(requests, chartWidth) {
+  const requestCount = requests.first_entry_ms.length;
+  if (requestCount === 0) {
+    contextChartOnPage = null;
+    return '<p class="page-note">The main thread made no requests.</p>';
+  }
+  const plot = plotArea(chartWidth);
+  const ticks = axisTicks(Math.max(...requests.context_tokens));
+  const largestTick = ticks[ticks.length - 1];
+  const lastRequestPosition = Math.max(1, requestCount - 1);
+  const xOfRequest = (requestPosition) => plot.left + (requestPosition / lastRequestPosition) * plot.width;
+  const yOfContext = (contextTokens) => plot.baseline - (contextTokens / largestTick) * plot.height;
+  const linePoints = requests.context_tokens
+    .map((contextTokens, requestPosition) => `${pixels(xOfRequest(requestPosition))},${pixels(yOfContext(contextTokens))}`)
+    .join(' ');
+  const dayLabels = [];
+  let lastLabelledDay = null;
+  let lastLabelX = -Infinity;
+  requests.first_entry_ms.forEach((firstEntryMs, requestPosition) => {
+    const day = formatDay(firstEntryMs);
+    const x = xOfRequest(requestPosition);
+    if (day !== lastLabelledDay && x - lastLabelX >= FIRST_REQUEST_OF_DAY_LABEL_MIN_SPACING) {
+      dayLabels.push(`<text x="${pixels(x)}" y="${plot.baseline + 17}">${escapeHtml(day)}</text>`);
+      lastLabelX = x;
+    }
+    lastLabelledDay = day;
+  });
+  contextChartOnPage = { requests, plot, largestTick, lastRequestPosition, chartWidth };
+  return `<svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Context size of the main thread at each request">
+      ${valueAxis(plot, ticks)}
+      <polygon class="context-area" points="${plot.left},${plot.baseline} ${linePoints} ${plot.left + plot.width},${plot.baseline}"></polygon>
+      <polyline class="context-line" points="${linePoints}"></polyline>
+      ${dayLabels.join('')}
+      <line id="context-crosshair" class="crosshair" y1="${plot.top}" y2="${plot.baseline}" visibility="hidden"></line>
+      <circle id="context-marker" class="marker" r="4" visibility="hidden"></circle>
+      <rect class="hit-area" id="context-hit-area" x="${plot.left}" y="${plot.top}" width="${plot.width}" height="${plot.height}" fill="transparent"></rect>
+    </svg>`;
+}
+
+function meter(seriesClass, part, whole) {
+  const filledShare = whole > 0 ? Math.min(100, (part / whole) * 100) : 0;
+  return `<div class="meter"><div class="meter-fill ${seriesClass}" style="width:${pixels(filledShare)}%"></div></div>`;
+}
+
+function showAllButton(showAllKey, rowCount, noun) {
+  return `<button class="quiet-button show-all" type="button" data-show-all="${showAllKey}">Show all ${escapeHtml(formatWholeNumber(rowCount))} ${escapeHtml(noun)}</button>`;
+}
+
+function agentName(agent) {
+  if (agent.is_main_thread) {
+    return { name: 'Main thread', detail: 'the session you talked to' };
+  }
+  const settings = [agent.agent_type, agent.requested_model, agent.effort].filter(Boolean).join(', ');
+  return { name: agent.description || agent.agent_type || 'Subagent', detail: settings || 'no settings recorded' };
+}
+
+function whoSpentIt(agents, showsEveryAgent) {
+  const mainThread = agents.find((agent) => agent.is_main_thread);
+  const subagents = agents.filter((agent) => !agent.is_main_thread);
+  const mainThreadTokens = mainThread ? tokensThroughTheModel(mainThread) : 0;
+  const subagentTokens = subagents.reduce((sum, agent) => sum + tokensThroughTheModel(agent), 0);
+  const sessionTokens = mainThreadTokens + subagentTokens;
+  const largestAgentTokens = Math.max(1, ...agents.map(tokensThroughTheModel));
+  const shownAgents = showsEveryAgent ? agents : agents.slice(0, ROWS_SHOWN_BEFORE_SHOW_ALL);
+  const agentRows = shownAgents
+    .map((agent) => {
+      const { name, detail } = agentName(agent);
+      const seriesClass = agent.is_main_thread ? 'main-thread' : 'subagents';
+      const agentTokens = tokensThroughTheModel(agent);
+      return `<tr>
+        <td><div class="name-cell"><span class="swatch ${seriesClass}"></span><div>
+          <div class="row-name">${escapeHtml(name)}</div><div class="row-detail">${escapeHtml(detail)}</div>
+        </div></div></td>
+        <td class="number">${escapeHtml(formatWholeNumber(agent.requests))}</td>
+        <td class="meter-cell">${meter(seriesClass, agentTokens, largestAgentTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(agentTokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(agent.output_tokens))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(agent.largest_context_tokens))}</td>
+        <td class="number">${escapeHtml(formatDuration(agent.model_ms))}</td>
+      </tr>`;
+    })
+    .join('');
+  const splitBar =
+    sessionTokens > 0
+      ? `<div class="split-bar">
+          <div class="split-part main-thread" style="flex:${mainThreadTokens}"></div>
+          <div class="split-part subagents" style="flex:${subagentTokens}"></div>
+        </div>`
+      : '';
+  return `${splitBar}
+    <ul class="legend">
+      <li><span class="swatch main-thread"></span>Main thread <strong>${escapeHtml(formatCompactNumber(mainThreadTokens))}</strong> ${escapeHtml(formatShare(mainThreadTokens, sessionTokens))}</li>
+      <li><span class="swatch subagents"></span>${escapeHtml(formatWholeNumber(subagents.length))} subagents <strong>${escapeHtml(formatCompactNumber(subagentTokens))}</strong> ${escapeHtml(formatShare(subagentTokens, sessionTokens))}</li>
+    </ul>
+    <div class="table-scroll"><table>
+      <thead><tr>
+        <th>Agent</th><th class="number">Requests</th><th colspan="2">Tokens through the model</th>
+        <th class="number">Output tokens</th><th class="number">Largest context</th><th class="number">Model time</th>
+      </tr></thead>
+      <tbody>${agentRows}</tbody>
+    </table></div>
+    ${agents.length > shownAgents.length ? showAllButton('agents', agents.length, 'agents') : ''}`;
+}
+
+function toolName(tool) {
+  const mcpName = MCP_TOOL_NAME.exec(tool.tool_name);
+  const name = mcpName ? mcpName[2] : tool.tool_name;
+  const details = [];
+  if (mcpName) {
+    details.push(`from ${mcpName[1]}`);
+  }
+  if (tool.waits_on_the_person) {
+    details.push('waits on your answer');
+  }
+  if (tool.main_thread_calls < tool.calls) {
+    details.push(`${formatWholeNumber(tool.calls - tool.main_thread_calls)} by subagents`);
+  }
+  return { name, detail: details.join(', ') };
+}
+
+function toolsTable(tools, showsEveryTool) {
+  if (tools.length === 0) {
+    return '<p class="page-note">No tool calls in this session.</p>';
+  }
+  const mostCalls = Math.max(1, ...tools.map((tool) => tool.calls));
+  const shownTools = showsEveryTool ? tools : tools.slice(0, ROWS_SHOWN_BEFORE_SHOW_ALL);
+  const toolRows = shownTools
+    .map((tool) => {
+      const { name, detail } = toolName(tool);
+      const answeredCalls = tool.calls - tool.calls_without_a_result;
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(name)}</div>${detail ? `<div class="row-detail">${escapeHtml(detail)}</div>` : ''}</td>
+        <td class="meter-cell">${meter('neutral', tool.calls, mostCalls)}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(tool.calls))}</td>
+        <td class="number">${escapeHtml(formatDuration(tool.waited_ms))}</td>
+        <td class="number">${escapeHtml(answeredCalls > 0 ? formatDuration(tool.waited_ms / answeredCalls) : 'no result')}</td>
+        <td class="number">${escapeHtml(formatBytes(tool.result_json_bytes))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(tool.errors))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Tool</th><th colspan="2">Calls</th><th class="number">Time until results</th>
+        <th class="number">Average</th><th class="number">Size of results</th><th class="number">Errors</th>
+      </tr></thead>
+      <tbody>${toolRows}</tbody>
+    </table></div>
+    ${tools.length > shownTools.length ? showAllButton('tools', tools.length, 'tools') : ''}`;
+}
+
+function whereTheTimeWent(session, time) {
+  const fromTimestamps = statTiles([
+    { label: 'Main thread, model working', value: formatDuration(time.main_thread_model_ms) },
+    { label: 'Main thread, tools running', value: formatDuration(time.main_thread_tool_ms) },
+    { label: 'Waiting on your answer', value: formatDuration(time.main_thread_waiting_on_the_person_ms) },
+    { label: 'Subagents, model working', value: formatDuration(time.subagent_model_ms), note: 'added up across agents that ran side by side' },
+  ]);
+  const fromTheHarness = statTiles([
+    { label: 'Session time', value: formatDuration(session.harness_total_duration_ms) },
+    { label: 'Model time', value: formatDuration(session.harness_model_duration_ms) },
+    { label: 'Tool time', value: formatDuration(session.harness_tool_duration_ms) },
+  ]);
+  return `<h3 class="card-subtitle">Measured by reeve from the transcript's timestamps</h3>${fromTimestamps}
+    <h3 class="card-subtitle">The harness's own totals, as it last wrote them</h3>${fromTheHarness}`;
+}
+
+function sessionPage(account, view, chartWidth) {
+  const { session, agents, tools, time, main_thread_requests: mainThreadRequests, compactions, hours } = account;
+  const mainThread = agents.find((agent) => agent.is_main_thread);
+  const subagentCount = agents.length - (mainThread ? 1 : 0);
+  const sessionRequests = agents.reduce((sum, agent) => sum + agent.requests, 0);
+  const sessionTokens = agents.reduce((sum, agent) => sum + tokensThroughTheModel(agent), 0);
+  const cacheReadTokens = agents.reduce((sum, agent) => sum + agent.cache_read_tokens, 0);
+  const headline = statTiles([
+    { label: 'Cost at API prices', value: formatDollars(session.harness_cost_usd), note: "the harness's own figure, not a bill" },
+    { label: 'Tokens through the model', value: formatCompactNumber(sessionTokens), note: `${formatShare(cacheReadTokens, sessionTokens)} read again from cache` },
+    { label: 'Requests', value: formatWholeNumber(sessionRequests), note: `${formatWholeNumber(mainThread ? mainThread.requests : 0)} by the main thread` },
+    { label: 'Subagents', value: formatWholeNumber(subagentCount) },
+    { label: 'Messages to the main thread', value: formatWholeNumber(time.main_thread_prompts), note: 'yours, and notices the harness sent' },
+  ]);
+  return `<div class="page-head">
+      <a class="back-link" href="#/">All sessions</a>
+      <h1>${escapeHtml(sessionTitle(session))}</h1>
+      <p class="page-detail">${escapeHtml(projectName(session))}, ${escapeHtml(formatMoment(session.first_record_ms))} to ${escapeHtml(formatMoment(session.last_record_ms))}</p>
+    </div>
+    ${headline}
+    ${card('Who spent it', 'Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.showsEveryAgent))}
+    ${card(
+      'How large the main thread context was at each request',
+      `Each step along the bottom is one request, so the filled area is everything the main thread sent to the model. ${formatWholeNumber(compactions.length)} compactions cut the context back down.`,
+      contextChart(mainThreadRequests, chartWidth),
+    )}
+    ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
+    ${card('Where the time went', 'The two sets of figures are measured differently and do not add up to each other yet.', whereTheTimeWent(session, time))}
+    ${card('Tools', 'Every tool called in the session, by the main thread and by subagents.', toolsTable(tools, view.showsEveryTool))}`;
+}
+
+function sessionRow(session) {
+  return {
+    session_id: session.session_id,
+    title: sessionTitle(session),
+    project: projectName(session),
+    last_record_ms: session.last_record_ms ?? 0,
+    requests: session.requests,
+    subagents: session.subagents,
+    tokens: tokensThroughTheModel(session),
+    harness_cost_usd: session.harness_cost_usd,
+  };
+}
+
+function sessionsTable(sessions, view) {
+  const filterText = view.filterText.trim().toLowerCase();
+  const matchingRows = sessions
+    .map(sessionRow)
+    .filter((row) => !filterText || row.title.toLowerCase().includes(filterText) || row.project.toLowerCase().includes(filterText));
+  const sortColumn = SESSION_COLUMNS.find((column) => column.key === view.sortKey);
+  const direction = view.isDescending ? -1 : 1;
+  matchingRows.sort((first, second) => {
+    const firstValue = first[sortColumn.key];
+    const secondValue = second[sortColumn.key];
+    if (sortColumn.isNumber) {
+      return ((firstValue ?? -1) - (secondValue ?? -1)) * direction;
+    }
+    return String(firstValue).localeCompare(String(secondValue)) * direction;
+  });
+  const shownRows = view.showsEverySession ? matchingRows : matchingRows.slice(0, SESSIONS_SHOWN_BEFORE_SHOW_ALL);
+  const mostTokens = Math.max(1, ...matchingRows.map((row) => row.tokens));
+  const headerCells = SESSION_COLUMNS.map((column) => {
+    const isSorted = column.key === view.sortKey;
+    const sortMark = isSorted ? (view.isDescending ? ' ↓' : ' ↑') : '';
+    const span = column.key === 'tokens' ? ' colspan="2"' : '';
+    return `<th class="sortable${column.isNumber && column.key !== 'tokens' ? ' number' : ''}${isSorted ? ' sorted' : ''}"${span} data-sort="${column.key}">${escapeHtml(column.label)}${sortMark}</th>`;
+  }).join('');
+  const bodyRows = shownRows
+    .map(
+      (row) => `<tr class="link-row" data-session="${escapeHtml(row.session_id)}">
+        <td><div class="row-name">${escapeHtml(row.title)}</div></td>
+        <td>${escapeHtml(row.project)}</td>
+        <td class="number">${escapeHtml(row.last_record_ms ? formatMoment(row.last_record_ms) : 'not recorded')}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(row.requests))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(row.subagents))}</td>
+        <td class="meter-cell">${meter('neutral', row.tokens, mostTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(row.tokens))}</td>
+        <td class="number">${escapeHtml(formatDollars(row.harness_cost_usd))}</td>
+      </tr>`,
+    )
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>${headerCells}</tr></thead>
+      <tbody>${bodyRows}</tbody>
+    </table></div>
+    ${matchingRows.length > shownRows.length ? showAllButton('sessions', matchingRows.length, 'sessions') : ''}`;
+}
+
+function overviewPage(overview, view, chartWidth) {
+  const { totals, sessions, hours } = overview;
+  const allTokens = tokensThroughTheModel(totals);
+  const headline = statTiles([
+    { label: 'Sessions', value: formatWholeNumber(totals.sessions), note: `with ${formatWholeNumber(totals.subagents)} subagents` },
+    { label: 'Tokens through the model', value: formatCompactNumber(allTokens), note: `${formatShare(totals.cache_read_tokens, allTokens)} read again from cache` },
+    { label: 'Requests', value: formatWholeNumber(totals.requests) },
+    {
+      label: 'Cost at API prices',
+      value: formatDollars(totals.harness_cost_usd),
+      note: `the harness's own figure, recorded for ${formatWholeNumber(totals.sessions_with_a_harness_cost)} sessions`,
+    },
+  ]);
+  return `<div class="page-head">
+      <h1>All sessions</h1>
+      <p class="page-detail">Every Claude Code transcript reeve has read on this machine.</p>
+    </div>
+    ${headline}
+    ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
+    <section class="card">
+      <h2 class="card-title">Sessions</h2>
+      <p class="card-detail">Open a session to see who spent it, how its context grew, and which tools it called.</p>
+      <div class="table-tools">
+        <input id="session-filter" class="filter-input" type="search" placeholder="Filter by title or project" value="${escapeHtml(view.filterText)}" aria-label="Filter sessions by title or project">
+      </div>
+      <div id="sessions-table">${sessionsTable(sessions, view)}</div>
+    </section>`;
+}
+
+function showNote(note) {
+  pageElement.innerHTML = `<p class="page-note">${escapeHtml(note)}</p>`;
+}
+
+function drawOverview() {
+  pageElement.innerHTML = overviewPage(overviewView.overview, overviewView, chartWidthOnPage());
+}
+
+function drawSessionsTable() {
+  document.getElementById('sessions-table').innerHTML = sessionsTable(overviewView.overview.sessions, overviewView);
+}
+
+function drawSession() {
+  pageElement.innerHTML = sessionPage(sessionView.account, sessionView, chartWidthOnPage());
+}
+
+async function readJson(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    throw new Error(await response.text());
+  }
+  return response.json();
+}
+
+async function showCurrentPage() {
+  hideTooltip();
+  const sessionRoute = SESSION_ROUTE.exec(location.hash);
+  try {
+    if (sessionRoute) {
+      if (!sessionView.account || sessionView.account.session.session_id !== sessionRoute[1]) {
+        showNote('Reading the accounts for this session');
+        sessionView.showsEveryAgent = false;
+        sessionView.showsEveryTool = false;
+      }
+      sessionView.account = await readJson(`/api/session/${sessionRoute[1]}`);
+      drawSession();
+      return;
+    }
+    if (!overviewView.overview) {
+      showNote('Reading the accounts');
+    }
+    overviewView.overview = await readJson('/api/overview');
+    drawOverview();
+  } catch (failure) {
+    showNote(`Reeve could not read the accounts: ${failure.message}`);
+  }
+}
+
+function redrawCurrentPage() {
+  if (SESSION_ROUTE.test(location.hash) && sessionView.account) {
+    drawSession();
+  } else if (overviewView.overview) {
+    drawOverview();
+  }
+}
+
+function showTooltip(lines, pointerX, pointerY) {
+  tooltipElement.replaceChildren(
+    ...lines.map((line, linePosition) => {
+      const lineElement = document.createElement('div');
+      lineElement.textContent = line;
+      if (linePosition === 0) {
+        lineElement.className = 'tooltip-title';
+      }
+      return lineElement;
+    }),
+  );
+  tooltipElement.hidden = false;
+  const tooltipBox = tooltipElement.getBoundingClientRect();
+  const fitsToTheRight = pointerX + TOOLTIP_OFFSET + tooltipBox.width <= window.innerWidth;
+  const left = fitsToTheRight ? pointerX + TOOLTIP_OFFSET : pointerX - TOOLTIP_OFFSET - tooltipBox.width;
+  const top = Math.min(pointerY + TOOLTIP_OFFSET, window.innerHeight - tooltipBox.height - TOOLTIP_OFFSET);
+  tooltipElement.style.left = `${Math.max(0, left)}px`;
+  tooltipElement.style.top = `${Math.max(0, top)}px`;
+}
+
+function hideTooltip() {
+  tooltipElement.hidden = true;
+  for (const hoverMarkId of ['context-crosshair', 'context-marker']) {
+    document.getElementById(hoverMarkId)?.setAttribute('visibility', 'hidden');
+  }
+}
+
+function pointAtContextChart(hitArea, pointerX, pointerY) {
+  const { requests, plot, largestTick, lastRequestPosition, chartWidth } = contextChartOnPage;
+  const chartBox = hitArea.ownerSVGElement.getBoundingClientRect();
+  const xInChart = (pointerX - chartBox.left) * (chartWidth / chartBox.width);
+  const requestPosition = Math.max(
+    0,
+    Math.min(requests.first_entry_ms.length - 1, Math.round(((xInChart - plot.left) / plot.width) * lastRequestPosition)),
+  );
+  const contextTokens = requests.context_tokens[requestPosition];
+  const x = pixels(plot.left + (requestPosition / lastRequestPosition) * plot.width);
+  const y = pixels(plot.baseline - (contextTokens / largestTick) * plot.height);
+  const crosshair = document.getElementById('context-crosshair');
+  crosshair.setAttribute('x1', x);
+  crosshair.setAttribute('x2', x);
+  crosshair.setAttribute('visibility', 'visible');
+  const marker = document.getElementById('context-marker');
+  marker.setAttribute('cx', x);
+  marker.setAttribute('cy', y);
+  marker.setAttribute('visibility', 'visible');
+  showTooltip(
+    [
+      `Request ${formatWholeNumber(requestPosition + 1)} of ${formatWholeNumber(requests.first_entry_ms.length)}`,
+      formatMoment(requests.first_entry_ms[requestPosition]),
+      `Context ${formatCompactNumber(contextTokens)} tokens`,
+      `Output ${formatCompactNumber(requests.output_tokens[requestPosition])} tokens`,
+    ],
+    pointerX,
+    pointerY,
+  );
+}
+
+function onPointerMove(event) {
+  const target = event.target;
+  if (target.id === 'context-hit-area' && contextChartOnPage) {
+    pointAtContextChart(target, event.clientX, event.clientY);
+    return;
+  }
+  const tip = target.dataset ? target.dataset.tip : undefined;
+  if (tip) {
+    showTooltip(tip.split('\n'), event.clientX, event.clientY);
+    return;
+  }
+  hideTooltip();
+}
+
+function onClick(event) {
+  const sortHeader = event.target.closest('[data-sort]');
+  if (sortHeader) {
+    const sortKey = sortHeader.dataset.sort;
+    overviewView.isDescending = overviewView.sortKey === sortKey ? !overviewView.isDescending : true;
+    overviewView.sortKey = sortKey;
+    drawSessionsTable();
+    return;
+  }
+  const showAll = event.target.closest('[data-show-all]');
+  if (showAll) {
+    if (showAll.dataset.showAll === 'sessions') {
+      overviewView.showsEverySession = true;
+      drawSessionsTable();
+      return;
+    }
+    sessionView.showsEveryAgent ||= showAll.dataset.showAll === 'agents';
+    sessionView.showsEveryTool ||= showAll.dataset.showAll === 'tools';
+    drawSession();
+    return;
+  }
+  const sessionLink = event.target.closest('[data-session]');
+  if (sessionLink) {
+    location.hash = `#/session/${sessionLink.dataset.session}`;
+  }
+}
+
+function onFilterInput(event) {
+  if (event.target.id === 'session-filter') {
+    overviewView.filterText = event.target.value;
+    drawSessionsTable();
+  }
+}
+
+async function readNewLines() {
+  readNewLinesButton.disabled = true;
+  readStatusElement.textContent = 'Reading new transcript lines';
+  try {
+    const parseRun = await readJson('/api/read-new-lines', { method: 'POST' });
+    readStatusElement.textContent = parseRun.headline;
+    await showCurrentPage();
+  } catch (failure) {
+    readStatusElement.textContent = `Reeve could not read them: ${failure.message}`;
+  } finally {
+    readNewLinesButton.disabled = false;
+  }
+}
+
+let resizeTimer = null;
+
+function onResize() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(redrawCurrentPage, 150);
+}
+
+window.addEventListener('hashchange', showCurrentPage);
+window.addEventListener('resize', onResize);
+document.addEventListener('mousemove', onPointerMove);
+document.addEventListener('click', onClick);
+document.addEventListener('input', onFilterInput);
+readNewLinesButton.addEventListener('click', readNewLines);
+showCurrentPage();

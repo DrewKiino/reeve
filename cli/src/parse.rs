@@ -34,6 +34,7 @@ const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 22] = [
     "derived-from",
     "file-history-delta",
     "file-history-snapshot",
+    "fork-context-ref",
     "frame-link",
     "history-suppression",
     "last-prompt",
@@ -41,14 +42,14 @@ const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 22] = [
     "pr-link",
     "queue-operation",
     "session-owner",
-    "summary",
     "tools-used",
 ];
 
-const SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE: [&str; 4] = [
+const SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE: [&str; 5] = [
     "api_error",
     "informational",
     "local_command",
+    "model_refusal_fallback",
     "stop_hook_summary",
 ];
 
