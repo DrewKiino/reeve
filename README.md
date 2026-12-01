@@ -96,6 +96,15 @@ The second is a grader for each report: an agent that is not told how the report
 
 Forty of the 41 wrong verdicts were checked by hand against the code and all forty held. Most are a count that is off or a search said to have one hit that has more. Five of the ten in the third locate-first run are functions the report says it could not locate, each of which is defined in `document.rs` or `paint_tree.rs`. So the claims are right about as often however the agent was told to work, the batching line loses nothing that three runs can show, and locating first gives a thinner report. A grader does not see what a report leaves out, and each report had one grader. The grader's prompt is `grade-head.txt` in the run folder, and the graders cost $15.55 together.
 
+An eighth test ran the batching line on a second agent, "Recon: planner list and checks", which started in the same second as the first on the same code and answers ten other questions. Three runs of each, and a grader on each report as in the seventh test.
+
+| Told to | Tokens per run | Requests | Code read | Cost at list prices | Places cited | Wrong claims |
+|---|---|---|---|---|---|---|
+| nothing (stock) | 4.0M, 5.3M, 5.1M | 47 | 148K | $2.83 | 84% | 2 of 370 |
+| make every independent call in the same turn | 1.9M, 1.6M, 3.0M | 18 | 167K | $2.37 | 80% | 4 of 350 |
+
+The line did on this agent what it did on the first: 54% fewer tokens against 55%, 18 requests against 17, and every run below every stock run. The places cited are again within the range of the stock runs, 71 to 93% against 79 to 89%. All six wrong verdicts held when checked by hand. The prompts are in `planner/` in the run folder.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
