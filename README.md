@@ -63,6 +63,8 @@ target/release/reeve board tools --root CODE_FOLDER --board board.json
 
 Two tests on 2026-12-01 replayed one read-only agent, whose job is to check a draft plan against the code. Neither showed a saving. With the stock tools three runs used 6.3M, 7.3M and 17.1M tokens. With these tools three runs used 8.3M, 12.0M and 14.7M. The agent opened with `about` four times, then searched and read about a hundred times as before, and never called `findings`.
 
+A third test replayed an agent whose job is to work out how the code behaves. With the stock tools three runs used 5.4M, 4.2M and 4.7M tokens. With these tools three runs used 3.6M, 2.6M and 4.4M. Both read the same amount of code, about 140K tokens. These tools made fewer requests, 35 on average against 47, because `read` takes several ranges in one call. `about` was called two or three times a run and `findings` once in all three, so the difference is not from what the board knows.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
