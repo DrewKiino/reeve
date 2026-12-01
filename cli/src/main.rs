@@ -3,6 +3,7 @@ mod attribution;
 mod board_citations;
 mod board_code;
 mod board_findings;
+mod board_known;
 mod board_server;
 mod board_tools;
 mod parse;

@@ -18,11 +18,30 @@ const BYTES_CHECKED_FOR_BINARY_CONTENT: usize = 1024;
 const WHERE_A_CODE_ITEM_STARTS: &str = r#"^\s*(?:(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|struct|enum|trait|impl|mod|type|union)\b|macro_rules!|(?:async\s+)?def\s|class\s|<%def\b|(?:export\s+)?(?:async\s+)?function\b|[A-Za-z_][A-Za-z0-9_]*\(\)\s*\{)"#;
 const EXTENSION_WHOSE_ITEMS_ARE_TABLES: &str = "toml";
 const EXTENSION_WHOSE_ITEMS_ARE_HEADINGS: &str = "md";
+const NAME_OF_A_CODE_ITEM: &str =
+    r"\b(?:fn|struct|enum|trait|mod|type|union|def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)";
+const EXTENSIONS_WHOSE_ITEMS_ARE_DEFINITIONS: [&str; 6] = ["rs", "py", "js", "ts", "sh", "mako"];
+const SHORTEST_DEFINITION_NAME_CHARACTERS: usize = 3;
 
 pub struct CodeRoots {
     roots: Vec<PathBuf>,
     files: Vec<PathBuf>,
     files_by_name: HashMap<String, Vec<usize>>,
+    definitions_by_name: HashMap<String, Vec<Definition>>,
+}
+
+pub struct Definition {
+    pub file: PathBuf,
+    pub first_line: usize,
+    pub last_line: usize,
+    pub signature: String,
+}
+
+pub struct ItemSpan {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub indentation: usize,
+    pub signature: String,
 }
 
 pub struct OutlineItem {
@@ -70,15 +89,63 @@ impl CodeRoots {
                     .push(file_index);
             }
         }
+        let name_of_a_code_item =
+            Regex::new(NAME_OF_A_CODE_ITEM).expect("the item name pattern compiles");
+        let mut definitions_by_name: HashMap<String, Vec<Definition>> = HashMap::new();
+        for file in files.iter() {
+            let holds_definitions = file
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    EXTENSIONS_WHOSE_ITEMS_ARE_DEFINITIONS.contains(&extension)
+                });
+            if !holds_definitions {
+                continue;
+            }
+            let Ok(lines) = lines_of(file) else {
+                continue;
+            };
+            for item_span in item_spans_of(&lines, file) {
+                let Some(item_name) = name_of_a_code_item
+                    .captures(&item_span.signature)
+                    .and_then(|captures| captures.get(1))
+                else {
+                    continue;
+                };
+                if item_name.as_str().len() < SHORTEST_DEFINITION_NAME_CHARACTERS {
+                    continue;
+                }
+                definitions_by_name
+                    .entry(item_name.as_str().to_owned())
+                    .or_default()
+                    .push(Definition {
+                        file: file.clone(),
+                        first_line: item_span.first_line,
+                        last_line: item_span.last_line,
+                        signature: item_span.signature,
+                    });
+            }
+        }
         Ok(CodeRoots {
             roots,
             files,
             files_by_name,
+            definitions_by_name,
         })
     }
 
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    pub fn definitions_named(&self, name: &str) -> &[Definition] {
+        self.definitions_by_name
+            .get(name)
+            .map_or(&[], |definitions| definitions.as_slice())
+    }
+
+    pub fn definition_count(&self) -> usize {
+        self.definitions_by_name.values().map(Vec::len).sum()
     }
 
     pub fn file_count(&self) -> usize {
@@ -268,6 +335,26 @@ pub fn outline_of(lines: &[String], file: &Path) -> Vec<OutlineItem> {
             line_number: line_index + 1,
             indentation: indentation_of(line),
             signature: line.trim().trim_end_matches('{').trim_end().to_owned(),
+        })
+        .collect()
+}
+
+pub fn item_spans_of(lines: &[String], file: &Path) -> Vec<ItemSpan> {
+    let outline_items = outline_of(lines, file);
+    outline_items
+        .iter()
+        .enumerate()
+        .map(|(item_index, outline_item)| {
+            let line_before_the_next_item_at_this_depth = outline_items[item_index + 1..]
+                .iter()
+                .find(|later_item| later_item.indentation <= outline_item.indentation)
+                .map_or(lines.len(), |later_item| later_item.line_number - 1);
+            ItemSpan {
+                first_line: outline_item.line_number,
+                last_line: line_before_the_next_item_at_this_depth.max(outline_item.line_number),
+                indentation: outline_item.indentation,
+                signature: outline_item.signature.clone(),
+            }
         })
         .collect()
 }
