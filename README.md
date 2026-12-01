@@ -59,9 +59,9 @@ target/release/reeve board fill --session SESSION.jsonl --finished-before 2026-1
 target/release/reeve board tools --root CODE_FOLDER --board board.json
 ```
 
-`board tools` is an MCP server on standard input and output. It gives an agent four tools: `search`, `outline`, `read`, and `findings`, which returns earlier findings with the text their cited lines hold now. Without `--board` there is no `findings` tool. `--describe` prints what was opened and stops.
+`board tools` is an MCP server on standard input and output. It gives an agent five tools. `about` answers first: where a function, type or file is, what is known about it, and where it is used. `findings` gives the full claims behind what `about` named. `search`, `outline` and `read` give hits and lines, and lead with what is known about them. Findings that cite the same lines are merged into one known place, ranked by how many agents reached it and whether its text still stands. Without `--board` nothing is known and there is no `findings` tool. `--describe` prints what was opened and stops.
 
-One test on 2026-12-01 replayed a read-only agent three ways. The stock tools used 7.35M tokens, these tools with findings 7.08M, and these tools without findings 13.35M. Two runs with the stock tools differed by more than that, so the test showed no saving.
+Two tests on 2026-12-01 replayed one read-only agent, whose job is to check a draft plan against the code. Neither showed a saving. With the stock tools three runs used 6.3M, 7.3M and 17.1M tokens. With these tools three runs used 8.3M, 12.0M and 14.7M. The agent opened with `about` four times, then searched and read about a hundred times as before, and never called `findings`.
 
 ## What the store holds
 
