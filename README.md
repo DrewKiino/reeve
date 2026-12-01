@@ -67,6 +67,8 @@ A third test replayed an agent whose job is to work out how the code behaves. Wi
 
 A fourth test kept the stock tools and changed only that agent's prompt. With the board's 59 warmest facts about the files the prompt names pasted in, three runs used 5.1M, 5.9M and 4.4M tokens, no lower than stock. With the full correct answer pasted in, three runs used 2.8M, 3.2M and 2.9M, which is 38% lower on average. Handed the answer, the agent still read about 100K tokens of code to check it, against about 140K without.
 
+A fifth test combined the full answer in the prompt with these tools. Three runs used 1.9M, 2.0M and 1.2M tokens, 65% lower than the stock tools on average, in 23 requests against 47. The same agent had used 10.6M when it first ran inside a session that carried about 70K tokens of system prompt and tool definitions on every request; every run in these tests was started from the command line with none of that.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
