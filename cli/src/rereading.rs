@@ -294,7 +294,7 @@ fn text_a_tool_call_wrote(line: &[u8], tool_call_id: &str) -> Option<String> {
     Some(texts_written.join("\n"))
 }
 
-fn line_without_its_number(line: &str) -> &str {
+pub fn line_without_its_number(line: &str) -> &str {
     let line = line.trim();
     if let Some((file_name, after_the_file_name)) = line.split_once(':') {
         let names_a_file = !file_name.is_empty()
