@@ -119,6 +119,24 @@ impl Accounts {
         Ok(json!({ "totals": totals, "sessions": sessions, "hours": hours }))
     }
 
+    pub fn list_price_usd_of_a_session(&self, session_id: &str) -> Result<Option<f64>, String> {
+        self.connection
+            .query_row(
+                &format!(
+                    "WITH {list_price}
+                     SELECT CASE WHEN COUNT(*) > 0 AND COUNT(*) = COUNT(list_price.model)
+                                 THEN SUM({COST_OF_A_REQUEST_AT_LIST_PRICES}) END
+                     FROM request
+                     LEFT JOIN list_price ON list_price.model = request.model
+                     WHERE request.session_id = ?1",
+                    list_price = list_price_as_a_query_table()
+                ),
+                params![session_id],
+                |row| row.get::<_, Option<f64>>(0),
+            )
+            .map_err(describe_failure)
+    }
+
     pub fn session(&self, session_id: &str) -> Result<Option<Value>, String> {
         let Some(session) = self.optional_row(
             "SELECT session_id, project_folder, custom_title, generated_title, working_directory,

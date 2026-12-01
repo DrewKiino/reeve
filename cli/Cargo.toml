@@ -3,6 +3,14 @@ name = "reeve"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "reeve"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reeve"
+path = "src/main.rs"
+
 [dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 clap = { version = "4.6", features = ["derive"] }

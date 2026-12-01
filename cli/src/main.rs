@@ -1,39 +1,20 @@
-mod accounts;
-mod attribution;
-mod board_citations;
-mod board_code;
-mod board_findings;
-mod board_known;
-mod board_server;
-mod board_tools;
-mod list_prices;
-mod parse;
-mod parse_run;
-mod rereading;
-mod serve;
-mod shell_command;
-mod store;
-mod timestamp;
-mod transcript_files;
-mod transcript_records;
-mod transcript_text;
-
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::board_code::CodeRoots;
-use crate::board_findings::{fill_board_from_final_reports, Board};
-use crate::board_server::serve_board_tools;
-use crate::board_tools::BoardTools;
-use crate::parse_run::read_new_transcript_lines;
-use crate::serve::Site;
-use crate::store::Store;
+use reeve::board_code::CodeRoots;
+use reeve::board_findings::{fill_board_from_final_reports, Board};
+use reeve::board_server::serve_board_tools;
+use reeve::board_tools::BoardTools;
+use reeve::default_places::{
+    store_path_when_none_is_named, transcripts_folder_when_none_is_named,
+};
+use reeve::parse_run::read_new_transcript_lines;
+use reeve::serve::Site;
+use reeve::store::Store;
 
-const TRANSCRIPTS_FOLDER_UNDER_HOME: &str = ".claude/projects";
-const STORE_FILE_UNDER_HOME: &str = ".reeve/reeve.sqlite";
 const DEFAULT_SITE_PORT: u16 = 7333;
 
 #[derive(Parser)]
@@ -244,22 +225,16 @@ fn open_store(store_path: &std::path::Path) -> Result<Store, String> {
 fn store_path_or_default(store_path: Option<PathBuf>) -> Result<PathBuf, String> {
     match store_path {
         Some(store_path) => Ok(store_path),
-        None => path_under_home(STORE_FILE_UNDER_HOME),
+        None => store_path_when_none_is_named(),
     }
 }
 
 fn transcript_paths_or_default(requested_paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     if requested_paths.is_empty() {
-        Ok(vec![path_under_home(TRANSCRIPTS_FOLDER_UNDER_HOME)?])
+        Ok(vec![transcripts_folder_when_none_is_named()?])
     } else {
         Ok(requested_paths)
     }
-}
-
-fn path_under_home(path_under_home: &str) -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(path_under_home))
-        .ok_or_else(|| "HOME is not set, so name the path".to_owned())
 }
 
 fn print_to_standard_output(text: &str) {
