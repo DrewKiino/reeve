@@ -116,6 +116,34 @@ The costs are at list prices. A reader started from the command line writes its 
 
 The main session made three requests and used 121K and 124K tokens. In the first run the two calls were sent in one turn and ran one after the other, 410 seconds in all: the harness overlaps an MCP tool's calls only when the tool is marked read only. With `readOnlyHint` set they ran together, 243 seconds. The main session here was itself started with none of the usual context, and these reports were not graded. The substitute is `shim/` in the run folder.
 
+A tenth test did for a reviewer what the earlier tests did for a reader. The agent it measures against is `lean-reviewer`, a subagent inside a session with two tools, Bash and Read, and one paragraph of instructions. Two review briefs from recorded sessions were run again word for word, both on quiver: one commit of 13 files, and a range of four commits. Three ways, three runs each: `lean-reviewer` launched inside a full session, the same reviewer started from the command line with none of the session's context, and that with the batching line added.
+
+| Brief | Reviewer | Starts at | Tokens per run | Requests | Cost at list prices | Seconds |
+|---|---|---|---|---|---|---|
+| one commit | inside a session | 14.4K | 3.3M, 3.0M, 5.3M | 31 | $2.80 | 546 |
+| | from the command line | 4.7K | 2.7M, 2.0M, 3.3M | 28 | $2.69 | 456 |
+| | with the batching line | 4.7K | 1.3M, 1.3M, 1.3M | 12 | $2.61 | 424 |
+| four commits | inside a session | 14.8K | 6.0M, 5.3M, 4.2M | 48 | $2.64 | 426 |
+| | from the command line | 5.0K | 2.1M, 4.3M, 3.6M | 41 | $2.33 | 337 |
+| | with the batching line | 5.1K | 1.4M, 3.0M, 1.0M | 21 | $1.97 | 294 |
+
+With the line the reviewer used 65% fewer tokens on both briefs, and 7% and 26% fewer dollars. A review writes 27K to 65K tokens of thinking and report, which no way of starting it changes, and a run from the command line pays the one hour price for what it writes to the cache.
+
+A grader read each report against the code and judged every finding real, wrong or unclear, not knowing which reviewer wrote it.
+
+| Brief | Reviewer | Findings judged real | Judged wrong | Places cited | Bugs later fixed, of 9 |
+|---|---|---|---|---|---|
+| one commit | inside a session | 15, 8, 10 | 0, 0, 0 | 78% | 4, 3, 4 |
+| | from the command line | 18, 10, 14 | 0, 0, 0 | 75% | 5, 3, 4 |
+| | with the batching line | 10, 13, 14 | 0, 0, 0 | 71% | 6, 6, 5 |
+| four commits | inside a session | 11, 7, 7 | 1, 1, 1 | 46% | |
+| | from the command line | 11, 9, 11 | 1, 0, 1 | 43% | |
+| | with the batching line | 7, 11, 9 | 1, 1, 0 | 57% | |
+
+Places cited is the measure of the seventh test: the share of the ten-line places two of the in-session reports both cite, with the third held out. The in-session runs ranged from 67 to 88% on the first brief and 38 to 50% on the second, where two reports share only six to eight places. The last column counts nine bugs that a later commit fixed after the recorded review of that commit, matched to each report's findings by reading them. Six of the eight wrong verdicts are one mistaken detail that reports of all three kinds made, a duplicate row said to fail where the insert ignores it; that one was checked by hand and held.
+
+Not run: `lean-reviewer` inside a session with the batching line. The briefs, the definitions and the grader prompts are in `reviewer/` in the run folder.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
