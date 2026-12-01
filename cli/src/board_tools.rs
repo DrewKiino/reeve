@@ -276,7 +276,13 @@ impl BoardTools {
             .collect();
         known_numbers.sort_by_key(|place_index| {
             let known_place = &self.known_places[*place_index];
-            (!is_inside_a_definition(known_place), known_place.warmth())
+            (
+                !is_inside_a_definition(known_place),
+                !known_place
+                    .what_a_reply_shows()
+                    .contains(&name_in_lowercase),
+                known_place.warmth(),
+            )
         });
         self.write_known(
             &mut reply,
@@ -378,9 +384,16 @@ impl BoardTools {
             .filter(|(words_matched, _)| *words_matched > 0)
             .collect();
         scored.sort_by_key(|(words_matched, place_index)| {
+            let known_place = &self.known_places[*place_index];
+            let what_the_reply_shows = known_place.what_a_reply_shows();
+            let words_in_what_the_reply_shows = words
+                .iter()
+                .filter(|word| what_the_reply_shows.contains(word.as_str()))
+                .count();
             (
+                std::cmp::Reverse(words_in_what_the_reply_shows),
                 std::cmp::Reverse(*words_matched),
-                self.known_places[*place_index].warmth(),
+                known_place.warmth(),
             )
         });
         let known_numbers: Vec<usize> = scored

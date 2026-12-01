@@ -79,6 +79,10 @@ impl KnownPlace {
     pub fn overlaps(&self, first_line: usize, last_line: usize) -> bool {
         self.first_line <= last_line && self.last_line >= first_line
     }
+
+    pub fn what_a_reply_shows(&self) -> String {
+        format!("{} {}", self.line_it_rests_on, self.claim_in_one_line).to_lowercase()
+    }
 }
 
 pub fn known_places(board: &Board, code_roots: &CodeRoots) -> Vec<KnownPlace> {
