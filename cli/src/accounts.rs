@@ -4,6 +4,7 @@ use rusqlite::types::Value as SqliteValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
 use serde_json::{json, Map, Number, Value};
 
+use crate::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
 use crate::transcript_text::what_a_tool_call_did;
 
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
@@ -130,28 +131,35 @@ impl Accounts {
             return Ok(None);
         };
         let agents = self.rows(
-            "SELECT
-                agent.agent_id,
-                agent.is_main_thread,
-                agent.agent_type,
-                agent.description,
-                agent.requested_model,
-                agent.effort,
-                COUNT(request.message_id) AS requests,
-                COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(request.cache_write_tokens), 0) AS cache_write_tokens,
-                COALESCE(SUM(request.cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(MAX(request.input_tokens + request.cache_write_tokens + request.cache_read_tokens), 0) AS largest_context_tokens,
-                MIN(request.first_entry_ms) AS first_request_ms,
-                MAX(request.last_entry_ms) AS last_request_ms,
-                COALESCE(SUM(request.last_entry_ms - request_attempt.started_ms), 0) AS model_ms
-             FROM agent
-             LEFT JOIN request ON request.agent_id = agent.agent_id
-             LEFT JOIN request_attempt ON request_attempt.request_ref = request.request_ref
-             WHERE agent.session_id = ?1
-             GROUP BY agent.agent_id
-             ORDER BY SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) DESC",
+            &format!(
+                "WITH {list_price}
+                 SELECT
+                    agent.agent_id,
+                    agent.is_main_thread,
+                    agent.agent_type,
+                    agent.description,
+                    agent.requested_model,
+                    agent.effort,
+                    COUNT(request.message_id) AS requests,
+                    COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(request.cache_write_tokens), 0) AS cache_write_tokens,
+                    COALESCE(SUM(request.cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(MAX(request.input_tokens + request.cache_write_tokens + request.cache_read_tokens), 0) AS largest_context_tokens,
+                    MIN(request.first_entry_ms) AS first_request_ms,
+                    MAX(request.last_entry_ms) AS last_request_ms,
+                    COALESCE(SUM(request.last_entry_ms - request_attempt.started_ms), 0) AS model_ms,
+                    COUNT(request.message_id) - COUNT(list_price.model) AS requests_on_a_model_with_no_list_price,
+                    SUM({COST_OF_A_REQUEST_AT_LIST_PRICES}) AS list_price_usd_of_the_priced_requests
+                 FROM agent
+                 LEFT JOIN request ON request.agent_id = agent.agent_id
+                 LEFT JOIN request_attempt ON request_attempt.request_ref = request.request_ref
+                 LEFT JOIN list_price ON list_price.model = request.model
+                 WHERE agent.session_id = ?1
+                 GROUP BY agent.agent_id
+                 ORDER BY SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) DESC",
+                list_price = list_price_as_a_query_table()
+            ),
             params![session_id],
         )?;
         let tools = self.rows(

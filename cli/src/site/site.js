@@ -366,6 +366,16 @@ function agentName(agent) {
   return { name: agent.description || agent.agent_type || 'Subagent', detail: settings || 'no settings recorded' };
 }
 
+function costAtListPrices(agent) {
+  if (agent.requests === 0) {
+    return 'no requests';
+  }
+  if (agent.requests_on_a_model_with_no_list_price > 0) {
+    return 'no list price for its model';
+  }
+  return dollarFormat.format(agent.list_price_usd_of_the_priced_requests);
+}
+
 function whoSpentIt(agents, showsEveryAgent) {
   const mainThread = agents.find((agent) => agent.is_main_thread);
   const subagents = agents.filter((agent) => !agent.is_main_thread);
@@ -386,6 +396,7 @@ function whoSpentIt(agents, showsEveryAgent) {
         <td class="number">${escapeHtml(formatWholeNumber(agent.requests))}</td>
         <td class="meter-cell">${meter(seriesClass, agentTokens, largestAgentTokens)}</td>
         <td class="number">${escapeHtml(formatCompactNumber(agentTokens))}</td>
+        <td class="number">${escapeHtml(costAtListPrices(agent))}</td>
         <td class="number">${escapeHtml(formatCompactNumber(agent.output_tokens))}</td>
         <td class="number">${escapeHtml(formatCompactNumber(agent.largest_context_tokens))}</td>
         <td class="number">${escapeHtml(formatDuration(agent.model_ms))}</td>
@@ -407,7 +418,7 @@ function whoSpentIt(agents, showsEveryAgent) {
     <div class="table-scroll"><table>
       <thead><tr>
         <th>Agent</th><th class="number">Requests</th><th colspan="2">Tokens through the model</th>
-        <th class="number">Output tokens</th><th class="number">Largest context</th><th class="number">Model time</th>
+        <th class="number">Cost at list prices</th><th class="number">Output tokens</th><th class="number">Largest context</th><th class="number">Model time</th>
       </tr></thead>
       <tbody>${agentRows}</tbody>
     </table></div>

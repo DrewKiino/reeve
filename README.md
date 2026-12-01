@@ -35,7 +35,7 @@ The size of a piece is how much the context grew when it entered. What the model
 
 Bash is broken down by the programs its calls ran. Reeve reads each Bash command and names the program that starts each pipeline, with its subcommand for programs such as git and cargo, so `cd repo && git log | head` is `git log`. It follows a variable or shell function the same command defined, and leaves out words that run no program, such as `cd` and `export`. A call that ran several programs is split among them in proportion to what each returns when it runs alone in that session, so those figures are estimates.
 
-The accounts are in tokens, split by input, cache write and cache read. The transcripts carry no prices.
+The accounts are in tokens, split by input, cache write and cache read. The transcripts carry no prices, so a session's page prices each agent's requests from a table of list prices in `list_prices.rs`. A model is in that table only when its prices reproduce the harness's own cost figures: Opus 5.5 to the cent on every run of the board tests, and Sonnet 5.5 on 508 of 518 sessions that used no other model. An agent that used any other model shows no cost.
 
 ## What had been read before
 
@@ -109,8 +109,10 @@ A ninth test put a substitute in place of the harness's own tool for launching a
 
 | Reader | Inside the original session | Through the substitute, two runs |
 |---|---|---|
-| style and layout call | 10.6M tokens, 55 requests, starts at 65.8K | 1.3M and 1.6M tokens, 15 requests each, starts at 5.8K |
-| planner list and checks | 9.7M tokens, 53 requests, starts at 65.3K | 1.7M and 2.5M tokens, 14 and 20 requests, starts at 5.6K |
+| style and layout call | 10.6M tokens, 55 requests, starts at 65.8K, $3.84 | 1.3M and 1.6M tokens, 15 requests each, starts at 5.8K, $1.85 and $2.23 |
+| planner list and checks | 9.7M tokens, 53 requests, starts at 65.3K, $3.65 | 1.7M and 2.5M tokens, 14 and 20 requests, starts at 5.6K, $2.15 and $2.46 |
+
+The costs are at list prices. A reader started from the command line writes its cache at the one hour price, $8 a million tokens for Opus 5.5, and a subagent inside a session at the five minute price, $5.
 
 The main session made three requests and used 121K and 124K tokens. In the first run the two calls were sent in one turn and ran one after the other, 410 seconds in all: the harness overlaps an MCP tool's calls only when the tool is marked read only. With `readOnlyHint` set they ran together, 243 seconds. The main session here was itself started with none of the usual context, and these reports were not graded. The substitute is `shim/` in the run folder.
 

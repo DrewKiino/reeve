@@ -6,6 +6,7 @@ mod board_findings;
 mod board_known;
 mod board_server;
 mod board_tools;
+mod list_prices;
 mod parse;
 mod parse_run;
 mod rereading;
