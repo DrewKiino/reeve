@@ -144,6 +144,34 @@ Places cited is the measure of the seventh test: the share of the ten-line place
 
 Not run: `lean-reviewer` inside a session with the batching line. The briefs, the definitions and the grader prompts are in `reviewer/` in the run folder.
 
+An eleventh test did the same for an agent that writes code. The agent it measures against is `general-purpose`, launched inside a full session. Two coding briefs from one recorded session were run again word for word, both on quiver and both from the same starting commit: one step of a plan in one file, and three steps across four files. Each coder got its own copy of the repo with every later commit taken out. Three ways, three runs each: `general-purpose` inside a session, a coder started from the command line with six tools (Bash, Read, Edit, Write, Grep, Glob), the memory index and the session's tool hooks, and that with the batching line added.
+
+| Brief | Coder | Starts at | Tokens per run | Requests | Cost at list prices | Seconds |
+|---|---|---|---|---|---|---|
+| one step | inside a session | 103.4K | 6.5M, 8.6M, 5.9M | 37 | $2.95 | 607 |
+| | from the command line | 17.7K | 2.9M, 2.8M, 2.5M | 33 | $2.10 | 584 |
+| | with the batching line | 17.7K | 2.0M, 1.8M, 1.3M | 18 | $1.96 | 548 |
+| three steps | inside a session | 104.0K | 9.8M, 10.6M, 10.8M | 46 | $4.11 | 1,055 |
+| | from the command line | 17.7K | 5.4M, 5.9M, 5.7M | 44 | $3.56 | 1,116 |
+| | with the batching line | 17.8K | 5.0M, 4.2M, 4.8M | 32 | $3.45 | 1,127 |
+
+With the line the coder used 75% and 55% fewer tokens, and 34% and 16% fewer dollars. Without it, 61% and 45% fewer tokens. A coder started from the command line in the session's folder loads that project's memory index by itself: four first runs that were also handed the index started at 26.4K and are left out of the table.
+
+All 18 results build and lint clean, and none breaks a rule of the brief that a diff or a command can show: no code comments, commits by path, nothing pushed. A grader then read each result against a fixed numbered list of what the brief asks for, 19 requirements for the first brief and 25 for the second, not knowing which coder wrote it.
+
+| Brief | Coder | Requirements judged done | Partly | Wrong | Not done |
+|---|---|---|---|---|---|
+| one step, of 19 | inside a session | 19, 19, 19 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
+| | from the command line | 18, 18, 17 | 1, 1, 2 | 0, 0, 0 | 0, 0, 0 |
+| | with the batching line | 19, 19, 19 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
+| three steps, of 25 | inside a session | 24, 21, 23 | 1, 2, 2 | 0, 2, 0 | 0, 0, 0 |
+| | from the command line | 24, 24, 22 | 1, 1, 3 | 0, 0, 0 | 0, 0, 0 |
+| | with the batching line | 24, 23, 24 | 1, 2, 1 | 0, 0, 0 | 0, 0, 0 |
+
+Every verdict short of done was read by hand. One is a real gap, and coders of all three kinds left it: of the two loops that reopen the worker's link, one does not send the event the brief asks for on every return, in two of the three in-session results and one of three of each other kind. The rest is the grader, one per result, judging the same code differently: the three verdicts against the command line coder on the first brief are for code of the same shape another grader passed in the in-session results, one of the two wrong verdicts is for an order of two lines that eight of the nine results share, and one requirement of the list asks for more than the brief does and cost every result of the second brief a verdict. One more is a change a coder made on purpose and reported in its hand-over: it sweeps a job's processes before it reaps the job's first process, not after, so that process's id cannot pass to another job in between.
+
+Not covered: a coder that is sent more messages after its brief, which is where most of the tokens of recorded coders are. The plan the briefs point at had been edited after the recorded runs, so every coder here used fewer requests than the recorded ones. The briefs, the requirement lists, the grader prompt and each run's verdicts are in `coder/test/` in the run folder.
+
 ## What the store holds
 
 The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
