@@ -22,7 +22,18 @@ reeve serve
 
 Reeve reads every transcript under `~/.claude/projects`, then shows the accounts at `http://127.0.0.1:7333`. Only this machine can open it. Each later run reads only what the transcripts have gained.
 
-For each session you see the tokens and cost of every agent, where the tokens went, what was read and how much of it had been read before, how large the context was at each request, and every tool it called.
+## What it shows
+
+| Page | What you see |
+|---|---|
+| All sessions | Every session with its project, requests, subagents, tokens and cost at API prices, plus tokens per day |
+| Where the tokens went | Every token of a session, charged to what caused it: tool results, tool calls, thinking, replies, your messages, what the harness attached, compaction summaries, and the context each agent starts with |
+| By tool | Tokens per tool, Bash split by the program each command ran, and the costliest single tool calls |
+| What was read | The files that cost the most to read, how many agents read each file, and how much of every read had been read before, by another agent, before a compaction or still in context |
+| Who spent it | Every agent in the session, main thread and subagents, with its requests, tokens, cost, largest context and time working |
+| Context size | How large the main thread's context was at each request, and where compactions cut it back |
+| Where the time went | Time the model worked, tools ran and the session waited on you, for the main thread and for subagents |
+| Tools, by time | Every tool call and how long it took to return |
 
 `reeve parse` reads without serving. `--rebuild` reads everything again, and `--store FILE` keeps the store somewhere else.
 
