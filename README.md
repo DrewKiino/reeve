@@ -1,4 +1,4 @@
-# reeve
+![reeve](assets/hero.jpg)
 
 Reeve accounts for where the time and tokens of agent sessions went. It reads Claude Code session transcripts and keeps what it finds in its own SQLite file, so the spend can be queried, charted and searched for patterns.
 
