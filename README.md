@@ -54,18 +54,10 @@ The same session's page also shows:
 
 Every request sends the whole context again. So a 10K tool result read early costs 10K tokens at every later request, until a compaction removes it. Reeve charges each request's tokens to the pieces in the context at that moment, so every token of a session is counted once, against what caused it.
 
-## What it found
-
-- **Where an agent starts costs the most.** A subagent inside a session starts with about 65K tokens of context and sends them again with every request. Started on its own from the command line, it starts at about 6K.
-- **One line of instruction halves the tokens.** Told to "make every independent tool call in the same turn", a reader used 55% fewer tokens, and graders found its answers about as accurate.
-- **Shared knowledge saves little.** Handed the full correct answer, an agent still read the code to check it and saved 38%. A shared board of what earlier agents found saved nothing.
-- **Dollars fall less than tokens**, because most tokens are cache reads, billed far below fresh input.
-
-[squire](https://github.com/DrewKiino/squire) puts the first two findings to work.
-
 ## More
 
 - [How reeve counts](docs/how-reeve-counts.md): the counting in full, and what the store holds.
-- [The tests](docs/tests.md): every test behind these findings, with each run's numbers.
+- [The tests](docs/tests.md): every test reeve has measured, with each run's numbers.
+- [squire](https://github.com/DrewKiino/squire): launches Claude Code agents lean, built on what reeve measured.
 
 MIT licensed.
