@@ -129,3 +129,13 @@ Every verdict short of done was read by hand. One is a real gap, and coders of a
 
 Not covered: a coder that is sent more messages after its brief, which is where most of the tokens of recorded coders are. The plan the briefs point at had been edited after the recorded runs, so every coder here used fewer requests than the recorded ones. The briefs, the requirement lists, the grader prompt and each run's verdicts are in `coder/test/` in the run folder.
 
+
+A twelfth test gave the challenger its own brief. A challenger argues against the rows of a draft plan, checking each against the code. Two challenge rounds of one recorded plan were replayed against clones frozen at the commits the originals read, three runs each, and every refutation was graded blind against the code, one grader per report. The control is the session's own prompt sent to the Explore reader. Version 1 moves the general rules into squire's brief and asks for the changes the plan is missing as well. Version 2 adds a batching rule, a quote of the row's own words, and a recheck before reporting. Version 3 is version 1 with one rule added: keep every command's output under about 80 lines.
+
+| Per run, mean of both rounds | Control | Version 1 | Version 2 | Version 3 |
+|---|---|---|---|---|
+| Tokens | 9.85M | 13.10M | 12.32M | 10.59M |
+| Real faults found | 33.5 | 38.7 | 30.8 | 38.3 |
+| Refutations the graders confirmed | 91% | 90% | 95% | 89% |
+
+A real fault is a row a grader confirmed a refutation of, or a missing change it confirmed. Version 1 cost more because it searched more: 18% more requests, each carrying 13% more context. Version 2's batching rule changed nothing, since these agents already chain several commands into each Bash call and send reads side by side, and its recheck dropped real faults with the false ones. Version 3's output rule cut the average context per request from 171K to about 120K tokens, which more than paid for the few extra requests it made. Version 3 is the challenger's brief in squire. The prompts, reports, grades and results are in `challenger/` in the run folder.
