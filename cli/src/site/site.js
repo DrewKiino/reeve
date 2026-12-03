@@ -376,6 +376,72 @@ function costAtListPrices(agent) {
   return dollarFormat.format(agent.list_price_usd_of_the_priced_requests);
 }
 
+function launchedAgentsTable(launchedAgents) {
+  const largestAgentTokens = Math.max(1, ...launchedAgents.map(tokensThroughTheModel));
+  const agentRows = launchedAgents
+    .map((agent) => {
+      const agentTokens = tokensThroughTheModel(agent);
+      const settings = [agent.kind, agent.launches > 1 ? `${formatWholeNumber(agent.launches)} messages` : null].filter(Boolean).join(', ');
+      return `<tr class="link-row" data-session="${escapeHtml(agent.launched_session_id)}">
+        <td><div class="name-cell"><span class="swatch subagents"></span><div>
+          <div class="row-name">${escapeHtml(agent.description || agent.kind || 'Agent')}</div><div class="row-detail">${escapeHtml(settings || 'no kind recorded')}</div>
+        </div></div></td>
+        <td class="number">${escapeHtml(formatWholeNumber(agent.requests))}</td>
+        <td class="meter-cell">${meter('subagents', agentTokens, largestAgentTokens)}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(agentTokens))}</td>
+        <td class="number">${escapeHtml(costAtListPrices(agent))}</td>
+        <td class="number">${escapeHtml(formatCompactNumber(agent.largest_context_tokens))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Agent</th><th class="number">Requests</th><th colspan="2">Tokens through the model</th>
+        <th class="number">Cost at list prices</th><th class="number">Largest context</th>
+      </tr></thead>
+      <tbody>${agentRows}</tbody>
+    </table></div>`;
+}
+
+function agentsByLauncherTable(launcherRows) {
+  const launchers = [...new Set(launcherRows.map((row) => row.launcher))];
+  const totalOf = (launcher) => {
+    const rows = launcherRows.filter((row) => row.launcher === launcher);
+    const runs = rows.reduce((sum, row) => sum + row.runs, 0);
+    return {
+      launcher,
+      kind: 'All kinds',
+      runs,
+      requests: rows.reduce((sum, row) => sum + row.requests, 0),
+      tokens: rows.reduce((sum, row) => sum + row.tokens, 0),
+      average_starting_context_tokens: rows.reduce((sum, row) => sum + row.average_starting_context_tokens * row.runs, 0) / Math.max(1, runs),
+      first_run_ms: Math.min(...rows.map((row) => row.first_run_ms)),
+      last_run_ms: Math.max(...rows.map((row) => row.last_run_ms)),
+    };
+  };
+  const rowMarkup = (row, isTotal) => `<tr${isTotal ? ' class="total-row"' : ''}>
+      <td><div class="row-name">${escapeHtml(isTotal ? row.launcher : row.kind)}</div>${isTotal ? `<div class="row-detail">${escapeHtml(formatDay(row.first_run_ms))} to ${escapeHtml(formatDay(row.last_run_ms))}</div>` : ''}</td>
+      <td class="number">${escapeHtml(formatWholeNumber(row.runs))}</td>
+      <td class="number">${escapeHtml(formatCompactNumber(row.tokens / Math.max(1, row.requests)))}</td>
+      <td class="number">${escapeHtml(formatWholeNumber(Math.round(row.requests / Math.max(1, row.runs))))}</td>
+      <td class="number">${escapeHtml(formatCompactNumber(row.tokens / Math.max(1, row.runs)))}</td>
+      <td class="number">${escapeHtml(formatCompactNumber(row.average_starting_context_tokens))}</td>
+    </tr>`;
+  const bodyRows = launchers
+    .map((launcher) => {
+      const kindRows = launcherRows.filter((row) => row.launcher === launcher);
+      return rowMarkup(totalOf(launcher), true) + kindRows.map((row) => rowMarkup(row, false)).join('');
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Launched by, and kind</th><th class="number">Agents</th><th class="number">Tokens per request</th>
+        <th class="number">Requests per agent</th><th class="number">Tokens per agent</th><th class="number">Starting context</th>
+      </tr></thead>
+      <tbody>${bodyRows}</tbody>
+    </table></div>`;
+}
+
 function whoSpentIt(agents, showsEveryAgent) {
   const mainThread = agents.find((agent) => agent.is_main_thread);
   const subagents = agents.filter((agent) => !agent.is_main_thread);
@@ -790,7 +856,7 @@ function whereTheTimeWent(session, time) {
 }
 
 function sessionPage(account, view, chartWidth) {
-  const { session, agents, tools, time, main_thread_requests: mainThreadRequests, compactions, hours } = account;
+  const { session, agents, launched_agents: launchedAgents, launched_by: launchedBy, tools, time, main_thread_requests: mainThreadRequests, compactions, hours } = account;
   const mainThread = agents.find((agent) => agent.is_main_thread);
   const subagentCount = agents.length - (mainThread ? 1 : 0);
   const sessionRequests = agents.reduce((sum, agent) => sum + agent.requests, 0);
@@ -807,6 +873,11 @@ function sessionPage(account, view, chartWidth) {
       <a class="back-link" href="#/">All sessions</a>
       <h1>${escapeHtml(sessionTitle(session))}</h1>
       <p class="page-detail">${escapeHtml(projectName(session))}, ${escapeHtml(formatMoment(session.first_record_ms))} to ${escapeHtml(formatMoment(session.last_record_ms))}</p>
+      ${
+        launchedBy
+          ? `<p class="page-detail">Launched through ${escapeHtml(launchedBy.launcher)}${launchedBy.kind ? ` as ${escapeHtml(launchedBy.kind)}` : ''} by <a class="inline-link" href="#/session/${escapeHtml(launchedBy.launching_session_id)}">${escapeHtml(launchedBy.launching_session_title || 'Untitled session')}</a></p>`
+          : ''
+      }
     </div>
     ${headline}
     ${card(
@@ -819,6 +890,15 @@ function sessionPage(account, view, chartWidth) {
       'Each tool result is compared with everything read or written earlier in the session, a line together with the line before it. Text that matches had been seen before: read by another agent, read by this agent before a compaction removed it, still in this agent\'s context, or written by another agent during the session. Tokens are what the results cost over their life in the context.',
       whatWasRead(account.what_was_read, view),
     )}
+    ${
+      launchedAgents.length > 0
+        ? card(
+            'Agents it launched through squire',
+            `Each of these ${formatWholeNumber(launchedAgents.length)} agents ran as a session of its own, so its tokens are not in this session's figures. Open one to see its own accounts.`,
+            launchedAgentsTable(launchedAgents),
+          )
+        : ''
+    }
     ${card('Who spent it','Every agent in the session, largest first. Tokens through the model counts input, output, and everything written to or read from cache.', whoSpentIt(agents, view.everyRowShownFor.has('agents')))}
     ${card(
       'How large the main thread context was at each request',
@@ -906,6 +986,11 @@ function overviewPage(overview, view, chartWidth) {
     </div>
     ${headline}
     ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
+    ${card(
+      'Agents, by what launched them',
+      "The Agent tool runs an agent inside the session that launched it; squire runs each agent as a session of its own. Starting context is the size of an agent's first request.",
+      agentsByLauncherTable(overview.agents_by_launcher),
+    )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>
       <p class="card-detail">Open a session to see who spent it, how its context grew, and which tools it called.</p>

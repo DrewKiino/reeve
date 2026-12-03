@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, St
 use serde_json::{json, Map, Number, Value};
 
 use crate::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
+use crate::parse::SQUIRE_LAUNCHER;
 use crate::transcript_text::what_a_tool_call_did;
 
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
@@ -12,6 +13,19 @@ const MILLISECONDS_PER_HOUR: i64 = 3_600_000;
 const BASH_CALL_THAT_RAN_NO_PROGRAM: &str = "no program";
 const MOST_AGENTS_COUNTED_APART: i64 = 10;
 const COSTLIEST_FILES_LISTED: i64 = 30;
+const LAUNCHED_BY_THE_AGENT_TOOL: &str = "Agent tool";
+const LAUNCH_WITH_NO_KIND: &str = "not recorded";
+const SQUIRE_KINDS_BY_THEIR_NAME_TODAY: [(&str, &str); 2] =
+    [("Explore", "explorer"), ("general-purpose", "builder")];
+const FIRST_LAUNCH_OF_AN_AGENT: &str =
+    "ORDER BY first.continues_an_agent, first.launched_ms LIMIT 1";
+const LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT: &str = "linked_launch AS (
+    SELECT launch.* FROM agent_launch AS launch
+    JOIN session AS launched ON launched.session_id = launch.launched_session_id
+    WHERE launched.first_record_ms >= (
+        SELECT MIN(earliest.launched_ms) FROM agent_launch AS earliest
+        WHERE earliest.session_id = launch.session_id
+          AND earliest.launched_session_id = launch.launched_session_id))";
 const SHARE_OF_A_RESULT_STILL_IN_CONTEXT: &str =
     "COALESCE(reread.passage_bytes_still_in_context, 0) * 1.0 / MAX(COALESCE(reread.text_bytes, 0), 1)";
 const SHARE_OF_A_RESULT_FROM_AN_EARLIER_CONTEXT: &str =
@@ -116,7 +130,61 @@ impl Accounts {
             [],
         )?;
         let hours = self.rows(&tokens_by_hour_query(""), [])?;
-        Ok(json!({ "totals": totals, "sessions": sessions, "hours": hours }))
+        let agents_by_launcher = self.rows(
+            &format!(
+                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
+                    SELECT launch.launched_session_id AS run_id,
+                           (SELECT {kind_named_today} FROM linked_launch AS first
+                            WHERE first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS kind
+                    FROM linked_launch AS launch
+                    GROUP BY launch.launched_session_id
+                 ), run_request AS (
+                    SELECT '{LAUNCHED_BY_THE_AGENT_TOOL}' AS launcher,
+                           COALESCE(agent.agent_type, '{LAUNCH_WITH_NO_KIND}') AS kind,
+                           agent.agent_id AS run_id,
+                           request.first_entry_ms,
+                           request.input_tokens + request.cache_write_tokens + request.cache_read_tokens AS context_tokens,
+                           request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens AS tokens
+                    FROM agent JOIN request ON request.agent_id = agent.agent_id
+                    WHERE agent.is_main_thread = 0
+                    UNION ALL
+                    SELECT '{SQUIRE}',
+                           COALESCE(launched.kind, '{LAUNCH_WITH_NO_KIND}'),
+                           launched.run_id,
+                           request.first_entry_ms,
+                           request.input_tokens + request.cache_write_tokens + request.cache_read_tokens,
+                           request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens
+                    FROM launched JOIN request ON request.session_id = launched.run_id
+                 ), ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY launcher, run_id ORDER BY first_entry_ms) AS position
+                    FROM run_request
+                 ), run AS (
+                    SELECT launcher, kind, run_id,
+                           COUNT(*) AS requests,
+                           SUM(tokens) AS tokens,
+                           MAX(CASE WHEN position = 1 THEN context_tokens END) AS starting_context_tokens,
+                           MIN(first_entry_ms) AS started_ms
+                    FROM ranked GROUP BY launcher, run_id
+                 )
+                 SELECT launcher, kind,
+                        COUNT(*) AS runs,
+                        SUM(requests) AS requests,
+                        SUM(tokens) AS tokens,
+                        AVG(starting_context_tokens) AS average_starting_context_tokens,
+                        MIN(started_ms) AS first_run_ms,
+                        MAX(started_ms) AS last_run_ms
+                 FROM run
+                 GROUP BY launcher, kind
+                 ORDER BY launcher, SUM(tokens) DESC",
+                SQUIRE = SQUIRE_LAUNCHER,
+                kind_named_today = squire_kind_as_named_today("first.kind")
+            ),
+            [],
+        )?;
+        Ok(
+            json!({ "totals": totals, "sessions": sessions, "hours": hours, "agents_by_launcher": agents_by_launcher }),
+        )
     }
 
     pub fn list_price_usd_of_a_session(&self, session_id: &str) -> Result<Option<f64>, String> {
@@ -177,6 +245,62 @@ impl Accounts {
                  GROUP BY agent.agent_id
                  ORDER BY SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) DESC",
                 list_price = list_price_as_a_query_table()
+            ),
+            params![session_id],
+        )?;
+        let launched_agents = self.rows(
+            &format!(
+                "WITH {list_price}, {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT},
+                 launched AS (
+                    SELECT launch.launched_session_id,
+                           (SELECT {kind_named_today} FROM linked_launch AS first
+                            WHERE first.session_id = ?1 AND first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS kind,
+                           (SELECT first.description FROM linked_launch AS first
+                            WHERE first.session_id = ?1 AND first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS description,
+                           COUNT(*) AS launches,
+                           MIN(launch.launched_ms) AS launched_ms
+                    FROM linked_launch AS launch
+                    WHERE launch.session_id = ?1
+                    GROUP BY launch.launched_session_id
+                 )
+                 SELECT
+                    launched.launched_session_id,
+                    launched.kind,
+                    launched.description,
+                    launched.launches,
+                    launched.launched_ms,
+                    COUNT(request.message_id) AS requests,
+                    COALESCE(SUM(request.input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(request.output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(request.cache_write_tokens), 0) AS cache_write_tokens,
+                    COALESCE(SUM(request.cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(MAX(request.input_tokens + request.cache_write_tokens + request.cache_read_tokens), 0) AS largest_context_tokens,
+                    COUNT(request.message_id) - COUNT(list_price.model) AS requests_on_a_model_with_no_list_price,
+                    SUM({COST_OF_A_REQUEST_AT_LIST_PRICES}) AS list_price_usd_of_the_priced_requests
+                 FROM launched
+                 LEFT JOIN request ON request.session_id = launched.launched_session_id
+                 LEFT JOIN list_price ON list_price.model = request.model
+                 GROUP BY launched.launched_session_id
+                 ORDER BY SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) DESC",
+                list_price = list_price_as_a_query_table(),
+                kind_named_today = squire_kind_as_named_today("first.kind")
+            ),
+            params![session_id],
+        )?;
+        let launched_by = self.optional_row(
+            &format!(
+                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}
+                 SELECT first.session_id AS launching_session_id,
+                        COALESCE(session.custom_title, session.generated_title) AS launching_session_title,
+                        first.launcher,
+                        {kind_named_today} AS kind
+                 FROM linked_launch AS first
+                 LEFT JOIN session ON session.session_id = first.session_id
+                 WHERE first.launched_session_id = ?1
+                 {FIRST_LAUNCH_OF_AN_AGENT}",
+                kind_named_today = squire_kind_as_named_today("first.kind")
             ),
             params![session_id],
         )?;
@@ -367,6 +491,8 @@ impl Accounts {
         Ok(Some(json!({
             "session": session,
             "agents": agents,
+            "launched_agents": launched_agents,
+            "launched_by": launched_by,
             "tools": tools,
             "time": time,
             "main_thread_requests": main_thread_requests,
@@ -543,6 +669,14 @@ fn say_what_the_tool_call_did(costly_tool_call: &mut Value) {
         "what_it_did".to_owned(),
         what_it_did.map_or(Value::Null, Value::String),
     );
+}
+
+fn squire_kind_as_named_today(kind_column: &str) -> String {
+    let renames: String = SQUIRE_KINDS_BY_THEIR_NAME_TODAY
+        .iter()
+        .map(|(name_then, name_today)| format!(" WHEN '{name_then}' THEN '{name_today}'"))
+        .collect();
+    format!("CASE {kind_column}{renames} ELSE {kind_column} END")
 }
 
 fn tokens_by_hour_query(request_filter: &str) -> String {

@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::value::RawValue;
 
 use crate::shell_command::{read_shell_command, FileTouched};
 use crate::store::{
-    AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow, PromptRow,
-    RequestAttemptRow, RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow,
+    AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow,
+    PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow,
     TranscriptFileProgress,
 };
 use crate::timestamp::unix_milliseconds_from_iso_timestamp;
 use crate::transcript_files::TranscriptFile;
 use crate::transcript_records::{
-    ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord, ContentBlock,
-    CostStateRecord, RecordHead, TitleRecord, ToolInput, UserRecord,
+    AgentLaunchInput, ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord,
+    ContentBlock, CostStateRecord, RecordHead, TitleRecord, ToolInput, UserRecord,
 };
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
@@ -32,6 +34,16 @@ const TEXT_BLOCK: &str = "text";
 const THINKING_BLOCK: &str = "thinking";
 const ATTACHMENT_WITHOUT_A_KIND: &str = "no-kind";
 const JSON_STRING_QUOTE_BYTES: usize = 2;
+const MCP_TOOL_PREFIX: &str = "mcp__";
+const MCP_SERVER_AND_TOOL_SEPARATOR: &str = "__";
+pub const SQUIRE_LAUNCHER: &str = "squire";
+const SQUIRE_SERVER_NAME_PART: &str = "squire";
+const SQUIRE_LAUNCH_TOOL_PREFIX: &str = "launch_";
+
+static SESSION_ID_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("the session id pattern is a valid regular expression")
+});
 
 const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 21] = [
     "agent-name",
@@ -413,8 +425,32 @@ impl FileReading<'_> {
                 call_byte_offset: line_byte_offset,
             })?;
             self.record_what_a_tool_call_touched(tool_call_id, tool_name, block.input)?;
+            if is_a_squire_launch(tool_name) {
+                self.record_agent_launch(tool_call_id, entry_ms, block.input)?;
+            }
         }
         Ok(true)
+    }
+
+    fn record_agent_launch(
+        &self,
+        tool_call_id: &str,
+        launched_ms: i64,
+        tool_input: Option<&RawValue>,
+    ) -> Result<(), String> {
+        let launch_input = tool_input
+            .and_then(|tool_input| serde_json::from_str::<AgentLaunchInput>(tool_input.get()).ok());
+        let launch_input = launch_input.as_ref();
+        self.store.insert_agent_launch(&AgentLaunchRow {
+            tool_call_id,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+            launcher: SQUIRE_LAUNCHER,
+            kind: launch_input.and_then(|input| input.subagent_type.as_deref()),
+            description: launch_input.and_then(|input| input.description.as_deref()),
+            continues_an_agent: launch_input.is_some_and(|input| input.continue_agent.is_some()),
+            launched_ms,
+        })
     }
 
     fn record_what_a_tool_call_touched(
@@ -530,6 +566,16 @@ impl FileReading<'_> {
                 })?;
                 if !was_the_first_result && !self.store.tool_call_is_known(tool_call_id)? {
                     self.outcome.tool_results_without_a_call += 1;
+                }
+                let launched_session_id = block
+                    .content
+                    .filter(|_| !block.is_error.unwrap_or(false))
+                    .and_then(|result| SESSION_ID_IN_TEXT.find(result.get()));
+                if let Some(launched_session_id) = launched_session_id {
+                    if self.store.launch_awaits_its_agent(tool_call_id)? {
+                        self.store
+                            .record_launched_session(tool_call_id, launched_session_id.as_str())?;
+                    }
                 }
             }
         }
@@ -666,6 +712,15 @@ impl FileReading<'_> {
         self.session_facts.harness_tool_duration_ms = record.total_tool_duration_ms;
         true
     }
+}
+
+fn is_a_squire_launch(tool_name: &str) -> bool {
+    tool_name
+        .strip_prefix(MCP_TOOL_PREFIX)
+        .and_then(|server_and_tool| server_and_tool.rsplit_once(MCP_SERVER_AND_TOOL_SEPARATOR))
+        .is_some_and(|(server, tool)| {
+            server.contains(SQUIRE_SERVER_NAME_PART) && tool.starts_with(SQUIRE_LAUNCH_TOOL_PREFIX)
+        })
 }
 
 fn bytes_of_blocks<'line>(

@@ -89,6 +89,13 @@ pub struct ToolInput {
 }
 
 #[derive(Deserialize)]
+pub struct AgentLaunchInput {
+    pub subagent_type: Option<String>,
+    pub description: Option<String>,
+    pub continue_agent: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct TextPart {
     pub text: Option<String>,
 }

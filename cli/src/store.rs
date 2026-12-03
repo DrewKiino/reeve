@@ -5,6 +5,22 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 const STORE_SCHEMA_VERSION: i64 = 4;
 
+const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
+CREATE TABLE IF NOT EXISTS agent_launch (
+    tool_call_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    launcher TEXT NOT NULL,
+    kind TEXT,
+    description TEXT,
+    continues_an_agent INTEGER NOT NULL,
+    launched_ms INTEGER NOT NULL,
+    launched_session_id TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_launch_by_launched_session ON agent_launch (launched_session_id);
+CREATE INDEX IF NOT EXISTS agent_launch_by_session ON agent_launch (session_id);
+";
+
 const STORE_SCHEMA: &str = "
 CREATE TABLE transcript_file (
     transcript_file_id INTEGER PRIMARY KEY,
@@ -209,7 +225,7 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 13] = [
+const COUNTED_TABLES: [&str; 14] = [
     "transcript_file",
     "session",
     "agent",
@@ -223,6 +239,7 @@ const COUNTED_TABLES: [&str; 13] = [
     "compaction",
     "context_piece",
     "result_reread",
+    "agent_launch",
 ];
 
 pub struct Store {
@@ -318,6 +335,17 @@ pub struct ToolResultRow<'row> {
     pub result_byte_offset: u64,
 }
 
+pub struct AgentLaunchRow<'row> {
+    pub tool_call_id: &'row str,
+    pub session_id: &'row str,
+    pub agent_id: &'row str,
+    pub launcher: &'row str,
+    pub kind: Option<&'row str>,
+    pub description: Option<&'row str>,
+    pub continues_an_agent: bool,
+    pub launched_ms: i64,
+}
+
 pub struct PromptRow<'row> {
     pub record_uuid: &'row str,
     pub session_id: &'row str,
@@ -400,6 +428,9 @@ impl Store {
         let connection = Self::connect(store_path)?;
         let schema_version = Self::schema_version(&connection)?;
         if schema_version == STORE_SCHEMA_VERSION {
+            connection
+                .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)
+                .or_say("adding its newer tables")?;
             return Ok(OpenedStore {
                 store: Store { connection },
                 was_emptied_for_a_new_schema: false,
@@ -415,6 +446,7 @@ impl Store {
         };
         connection
             .execute_batch(STORE_SCHEMA)
+            .and_then(|()| connection.execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION))
             .or_say("creating its tables")?;
         connection
             .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
@@ -807,6 +839,53 @@ impl Store {
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM tool_call WHERE tool_call_id = ?1)")
             .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
             .or_say("looking up a tool call")
+    }
+
+    pub fn insert_agent_launch(&self, agent_launch: &AgentLaunchRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO agent_launch (tool_call_id, session_id, agent_id, launcher, kind, description,
+                 continues_an_agent, launched_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(tool_call_id) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    agent_launch.tool_call_id,
+                    agent_launch.session_id,
+                    agent_launch.agent_id,
+                    agent_launch.launcher,
+                    agent_launch.kind,
+                    agent_launch.description,
+                    agent_launch.continues_an_agent,
+                    agent_launch.launched_ms
+                ])
+            })
+            .or_say("recording an agent launch")?;
+        Ok(())
+    }
+
+    pub fn launch_awaits_its_agent(&self, tool_call_id: &str) -> Result<bool, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM agent_launch WHERE tool_call_id = ?1 AND launched_session_id IS NULL)",
+            )
+            .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
+            .or_say("looking up an agent launch")
+    }
+
+    pub fn record_launched_session(
+        &self,
+        tool_call_id: &str,
+        launched_session_id: &str,
+    ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "UPDATE agent_launch SET launched_session_id = ?2
+                 WHERE tool_call_id = ?1 AND launched_session_id IS NULL",
+            )
+            .and_then(|mut statement| statement.execute(params![tool_call_id, launched_session_id]))
+            .or_say("recording which session an agent launch started")?;
+        Ok(())
     }
 
     pub fn insert_prompt(&self, prompt: &PromptRow) -> Result<(), String> {

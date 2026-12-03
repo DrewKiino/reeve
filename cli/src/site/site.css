@@ -394,6 +394,14 @@ tr.link-row:hover td {
   font-weight: 550;
 }
 
+.total-row td {
+  background: var(--hover-wash);
+}
+
+.inline-link {
+  color: var(--ink);
+}
+
 .row-detail {
   color: var(--ink-secondary);
   font-size: 12px;
