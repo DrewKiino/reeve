@@ -240,36 +240,19 @@ function seriesLegend() {
   </ul>`;
 }
 
-function equalBands(days, plot) {
+function dayColumnsChart(days, chartWidth, { valueOf, tipLinesOf, columns, ariaLabel }) {
+  const plot = plotArea(chartWidth);
+  const ticks = axisTicks(Math.max(...days.map(valueOf)));
+  const largestTick = ticks[ticks.length - 1];
   const bandWidth = plot.width / days.length;
   const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
-  return days.map((day, dayPosition) => ({
+  const bands = days.map((day, dayPosition) => ({
     day,
     bandLeft: plot.left + dayPosition * bandWidth,
     bandWidth,
     columnLeft: plot.left + dayPosition * bandWidth + (bandWidth - columnWidth) / 2,
     columnWidth,
   }));
-}
-
-function bandsAsWideAsTheirShare(days, plot, shareOf) {
-  const shownDays = days.filter((day) => shareOf(day) > 0);
-  const widthForColumns = plot.width - SURFACE_GAP * shownDays.length;
-  const allShares = shownDays.reduce((sum, day) => sum + shareOf(day), 0);
-  let bandLeft = plot.left;
-  return shownDays.map((day) => {
-    const columnWidth = Math.max(1, (widthForColumns * shareOf(day)) / allShares);
-    const band = { day, bandLeft, bandWidth: columnWidth + SURFACE_GAP, columnLeft: bandLeft + SURFACE_GAP / 2, columnWidth };
-    bandLeft += band.bandWidth;
-    return band;
-  });
-}
-
-function dayColumnsChart(days, chartWidth, { valueOf, widthShareOf, tipLinesOf, columns, ariaLabel }) {
-  const plot = plotArea(chartWidth);
-  const ticks = axisTicks(Math.max(...days.map(valueOf)));
-  const largestTick = ticks[ticks.length - 1];
-  const bands = widthShareOf ? bandsAsWideAsTheirShare(days, plot, widthShareOf) : equalBands(days, plot);
   let lastLabelCenter = -Infinity;
   const columnShapes = bands
     .map(({ day, bandLeft, bandWidth, columnLeft, columnWidth }) => {
@@ -328,58 +311,135 @@ function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
 }
 
 const AGENT_JOBS = [
-  { job: 'reads', name: 'reading' },
-  { job: 'reviews', name: 'reviewing' },
-  { job: 'writes', name: 'writing' },
-  { job: 'other', name: 'other' },
+  { job: 'reads', name: 'Reading' },
+  { job: 'reviews', name: 'Reviewing' },
+  { job: 'writes', name: 'Writing' },
+  { job: 'other', name: 'Other' },
 ];
+const AGENT_DOT_RADIUS = 2.5;
+const SHARE_OF_A_DAY_THE_DOTS_SPREAD_OVER = 0.7;
+const SHARE_OF_A_DAY_THE_MEDIAN_SPANS = 0.9;
+const GOLDEN_RATIO_FRACTION = 0.6180339887;
 
-function tokensPerAgentChart(agentsByHour, chartWidth) {
-  if (agentsByHour.length === 0) {
+function median(sortedValues) {
+  const middle = Math.floor(sortedValues.length / 2);
+  return sortedValues.length % 2 === 1 ? sortedValues[middle] : (sortedValues[middle - 1] + sortedValues[middle]) / 2;
+}
+
+function localDayStart(unixMilliseconds) {
+  const moment = new Date(unixMilliseconds);
+  return new Date(moment.getFullYear(), moment.getMonth(), moment.getDate()).getTime();
+}
+
+function agentsByLocalDay(agents) {
+  const agentsByDayStart = new Map();
+  for (const agent of agents) {
+    const dayStart = localDayStart(agent.started_ms);
+    agentsByDayStart.set(dayStart, [...(agentsByDayStart.get(dayStart) ?? []), agent]);
+  }
+  const dayStarts = [...agentsByDayStart.keys()];
+  const lastDayStart = Math.max(...dayStarts);
+  const days = [];
+  for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
+    const agentsOfTheDay = (agentsByDayStart.get(cursor.getTime()) ?? []).slice().sort((left, right) => left.tokens - right.tokens);
+    days.push({
+      dayStart: cursor.getTime(),
+      agents: agentsOfTheDay,
+      medianTokens: agentsOfTheDay.length > 0 ? median(agentsOfTheDay.map((agent) => agent.tokens)) : 0,
+    });
+  }
+  return days;
+}
+
+function powersOfTenSpanning(smallest, largest) {
+  const powers = [];
+  for (let exponent = Math.floor(Math.log10(smallest)); exponent <= Math.ceil(Math.log10(largest)); exponent += 1) {
+    powers.push(10 ** exponent);
+  }
+  return powers;
+}
+
+function agentJobLegend() {
+  return `<ul class="legend">${AGENT_JOBS.map(({ job, name }) => `<li><span class="swatch job-${job}"></span>${name}</li>`).join('')}</ul>`;
+}
+
+function tokensPerAgentChart(agents, chartWidth) {
+  if (agents.length === 0) {
     return '<p class="page-note">No agents in the store yet.</p>';
   }
-  const sumOf = (rows, field) => rows.reduce((sum, row) => sum + row[field], 0);
-  const averageTokensOfAJob = new Map(
-    AGENT_JOBS.map(({ job }) => {
-      const rowsOfTheJob = agentsByHour.filter((row) => row.job === job);
-      return [job, sumOf(rowsOfTheJob, 'tokens') / Math.max(1, sumOf(rowsOfTheJob, 'agents'))];
-    }),
-  );
-  const averageTokensOfAnyAgent = sumOf(agentsByHour, 'tokens') / sumOf(agentsByHour, 'agents');
-  const hourRows = agentsByHour.map((row) => ({
-    ...Object.fromEntries(AGENT_JOBS.map(({ job }) => [job, row.job === job ? row.agents : 0])),
-    hours_since_1970: row.hours_since_1970,
-    agents: row.agents,
-    tokens: row.tokens,
-    tokensExpectedForItsJobs: row.agents * averageTokensOfAJob.get(row.job),
-  }));
-  const days = sumsByLocalDay(hourRows, ['agents', 'tokens', 'tokensExpectedForItsJobs', ...AGENT_JOBS.map(({ job }) => job)]).map((day) => ({
-    ...day,
-    tokensPerAgent: day.agents > 0 ? day.tokens / day.agents : 0,
-    tokensPerAgentForTheJobMix: day.agents > 0 ? (day.tokens / day.tokensExpectedForItsJobs) * averageTokensOfAnyAgent : 0,
-  }));
-  const jobCounts = (day) =>
-    AGENT_JOBS.filter(({ job }) => day[job] > 0)
-      .map(({ job, name }) => `${formatWholeNumber(day[job])} ${name}`)
-      .join(', ');
-  return dayColumnsChart(days, chartWidth, {
-    valueOf: (day) => day.tokensPerAgentForTheJobMix,
-    widthShareOf: (day) => day.agents,
-    tipLinesOf: (day) =>
-      day.agents > 0
-        ? [
-            `${formatCompactNumber(day.tokensPerAgentForTheJobMix)} tokens per agent, weighed for its jobs`,
-            `${formatCompactNumber(day.tokensPerAgent)} tokens per agent as spent`,
-            `${formatWholeNumber(day.agents)} agents: ${jobCounts(day)}`,
-          ]
-        : ['No agents'],
-    columns: [
-      { title: 'Agents', cellOf: (day) => formatWholeNumber(day.agents) },
-      { title: 'Tokens per agent', cellOf: (day) => formatCompactNumber(day.tokensPerAgent) },
-      { title: 'Weighed for its jobs', cellOf: (day) => formatCompactNumber(day.tokensPerAgentForTheJobMix) },
-    ],
-    ariaLabel: 'Tokens per agent per day, weighed for the jobs the agents did',
-  });
+  const days = agentsByLocalDay(agents);
+  const plot = plotArea(chartWidth);
+  const ticks = powersOfTenSpanning(Math.max(1, Math.min(...agents.map((agent) => agent.tokens))), Math.max(...agents.map((agent) => agent.tokens)));
+  const logOfLowestTick = Math.log10(ticks[0]);
+  const logSpan = Math.log10(ticks[ticks.length - 1]) - logOfLowestTick;
+  const heightOf = (tokens) => plot.baseline - ((Math.log10(Math.max(tokens, ticks[0])) - logOfLowestTick) / logSpan) * plot.height;
+  const axis = ticks
+    .map((tick, tickPosition) => {
+      const y = pixels(heightOf(tick));
+      return `<line class="${tickPosition === 0 ? 'baseline' : 'gridline'}" x1="${plot.left}" x2="${plot.left + plot.width}" y1="${y}" y2="${y}"></line>
+        <text x="${plot.left - 8}" y="${y + 4}" text-anchor="end">${escapeHtml(formatCompactNumber(tick))}</text>`;
+    })
+    .join('');
+  const bandWidth = plot.width / days.length;
+  const jobName = new Map(AGENT_JOBS.map(({ job, name }) => [job, name]));
+  let lastLabelCenter = -Infinity;
+  const dayMarks = days
+    .map((day, dayPosition) => {
+      const bandLeft = plot.left + dayPosition * bandWidth;
+      const bandCenter = bandLeft + bandWidth / 2;
+      const labelFits = bandCenter - lastLabelCenter >= AXIS_LABEL_MIN_SPACING;
+      if (labelFits) {
+        lastLabelCenter = bandCenter;
+      }
+      const dayLabel = labelFits
+        ? `<text x="${pixels(bandCenter)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
+        : '';
+      const dayTip = [
+        formatWeekdayAndDay(day.dayStart),
+        day.agents.length > 0
+          ? `${formatWholeNumber(day.agents.length)} agents, the middle one spent ${formatCompactNumber(day.medianTokens)} tokens`
+          : 'No agents',
+      ].join('\n');
+      const dayHit = `<rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(dayTip)}"></rect>`;
+      const dots = day.agents
+        .map((agent, agentPosition) => {
+          const spread = ((agentPosition * GOLDEN_RATIO_FRACTION) % 1) - 0.5;
+          const x = bandCenter + spread * bandWidth * SHARE_OF_A_DAY_THE_DOTS_SPREAD_OVER;
+          const tip = [
+            agent.description || 'Untitled agent',
+            `${jobName.get(agent.job)}, ${formatCompactNumber(agent.tokens)} tokens`,
+            formatMoment(agent.started_ms),
+          ].join('\n');
+          return `<circle class="dot job-${agent.job}" cx="${pixels(x)}" cy="${pixels(heightOf(agent.tokens))}" r="${AGENT_DOT_RADIUS}" data-tip="${escapeHtml(tip)}"></circle>`;
+        })
+        .join('');
+      const medianHalfWidth = (bandWidth * SHARE_OF_A_DAY_THE_MEDIAN_SPANS) / 2;
+      const medianMark =
+        day.agents.length > 0
+          ? `<line class="median" x1="${pixels(bandCenter - medianHalfWidth)}" x2="${pixels(bandCenter + medianHalfWidth)}" y1="${pixels(heightOf(day.medianTokens))}" y2="${pixels(heightOf(day.medianTokens))}"></line>`
+          : '';
+      return { under: `${dayHit}${dayLabel}`, over: `${dots}${medianMark}` };
+    });
+  const tableRows = days
+    .map(
+      (day) => `<tr>
+        <td>${escapeHtml(formatDay(day.dayStart))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(day.agents.length))}</td>
+        <td class="number">${day.agents.length > 0 ? escapeHtml(formatCompactNumber(day.medianTokens)) : ''}</td>
+      </tr>`,
+    )
+    .join('');
+  return `${agentJobLegend()}
+    <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens each agent spent, one dot per agent, by the day it started">
+      ${axis}${dayMarks.map((marks) => marks.under).join('')}${dayMarks.map((marks) => marks.over).join('')}
+    </svg>
+    <details class="table-view">
+      <summary>Show as a table</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Day</th><th class="number">Agents</th><th class="number">Middle agent's tokens</th></tr></thead>
+        <tbody>${tableRows}</tbody>
+      </table></div>
+    </details>`;
 }
 
 function tokensPerDayChart(hours, chartWidth) {
@@ -1088,9 +1148,9 @@ function overviewPage(overview, view, chartWidth) {
       agentTokensPerDayChart(overview.agent_tokens_by_hour, chartWidth),
     )}
     ${card(
-      'Tokens per agent, per day',
-      'What one agent spent on average, from its first message to its last, on the day it started. Each column is as wide as the agents that started that day. Each day is weighed for its jobs: every agent counts at what its job (reading, reviewing, writing) averages across all days, so a day of mostly writers does not look costlier only for that.',
-      tokensPerAgentChart(overview.agents_by_hour, chartWidth),
+      'Tokens per agent',
+      'One dot per agent, on the day it started, at the tokens it spent from its first message to its last. The tick across each day marks its middle agent: half spent more, half less. The scale steps by ten times.',
+      tokensPerAgentChart(overview.agents, chartWidth),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>

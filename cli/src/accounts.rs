@@ -152,38 +152,41 @@ impl Accounts {
             ),
             [],
         )?;
-        let agents_by_hour = self.rows(
+        let agents = self.rows(
             &format!(
-                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched_kind AS (
+                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
                     SELECT launch.launched_session_id AS session_id,
                            (SELECT first.kind FROM linked_launch AS first
                             WHERE first.launched_session_id = launch.launched_session_id
-                            {FIRST_LAUNCH_OF_AN_AGENT}) AS kind
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS kind,
+                           (SELECT first.description FROM linked_launch AS first
+                            WHERE first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS description
                     FROM linked_launch AS launch
                     GROUP BY launch.launched_session_id
                  ), agent_run AS (
                     SELECT agent.agent_type AS kind,
+                           agent.description,
+                           agent.session_id,
                            SUM({tokens}) AS tokens,
                            MIN(request.first_entry_ms) AS started_ms
                     FROM agent JOIN request ON request.agent_id = agent.agent_id
                     WHERE agent.is_main_thread = 0
                     GROUP BY agent.agent_id
                     UNION ALL
-                    SELECT launched_kind.kind,
+                    SELECT launched.kind,
+                           launched.description,
+                           launched.session_id,
                            SUM({tokens}),
                            MIN(request.first_entry_ms)
-                    FROM launched_kind
-                    JOIN request ON request.session_id = launched_kind.session_id
+                    FROM launched
+                    JOIN request ON request.session_id = launched.session_id
                     JOIN agent ON agent.agent_id = request.agent_id AND agent.is_main_thread = 1
-                    GROUP BY launched_kind.session_id
+                    GROUP BY launched.session_id
                  )
-                 SELECT started_ms / {MILLISECONDS_PER_HOUR} AS hours_since_1970,
-                        {job} AS job,
-                        COUNT(*) AS agents,
-                        SUM(tokens) AS tokens
+                 SELECT started_ms, {job} AS job, tokens, description, session_id
                  FROM agent_run
-                 GROUP BY hours_since_1970, job
-                 ORDER BY hours_since_1970",
+                 ORDER BY started_ms",
                 tokens = "request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens",
                 job = job_of_an_agent_kind("kind")
             ),
@@ -193,7 +196,7 @@ impl Accounts {
             "totals": totals,
             "sessions": sessions,
             "agent_tokens_by_hour": agent_tokens_by_hour,
-            "agents_by_hour": agents_by_hour,
+            "agents": agents,
         }))
     }
 

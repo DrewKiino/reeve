@@ -12,6 +12,10 @@
   --series-subagents: #f47230;
   --neutral-bar: #9c9c9c;
   --meter-track: #efefef;
+  --job-reads: #257de0;
+  --job-reviews: #f47230;
+  --job-writes: #00b894;
+  --job-other: #9c9c9c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -29,6 +33,10 @@
     --series-subagents: #e76624;
     --neutral-bar: #666666;
     --meter-track: #303030;
+    --job-reads: #338ced;
+    --job-reviews: #e76624;
+    --job-writes: #00a888;
+    --job-other: #666666;
   }
 }
 
@@ -283,6 +291,51 @@ h1 {
 
 .chart .column.subagents {
   fill: var(--series-subagents);
+}
+
+.swatch.job-reads {
+  background: var(--job-reads);
+}
+
+.swatch.job-reviews {
+  background: var(--job-reviews);
+}
+
+.swatch.job-writes {
+  background: var(--job-writes);
+}
+
+.swatch.job-other {
+  background: var(--job-other);
+}
+
+.chart .dot {
+  stroke: var(--surface);
+  stroke-width: 1;
+  fill-opacity: 0.85;
+}
+
+.chart .dot.job-reads {
+  fill: var(--job-reads);
+}
+
+.chart .dot.job-reviews {
+  fill: var(--job-reviews);
+}
+
+.chart .dot.job-writes {
+  fill: var(--job-writes);
+}
+
+.chart .dot.job-other {
+  fill: var(--job-other);
+}
+
+.chart .median {
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+  pointer-events: none;
 }
 
 .chart .hit {
