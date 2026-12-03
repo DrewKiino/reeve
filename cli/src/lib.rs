@@ -1,4 +1,5 @@
 pub mod accounts;
+mod agent_chart;
 mod attribution;
 mod board_citations;
 pub mod board_code;
@@ -6,6 +7,7 @@ pub mod board_findings;
 mod board_known;
 pub mod board_server;
 pub mod board_tools;
+pub mod chart_picture;
 pub mod default_places;
 mod list_prices;
 mod parse;

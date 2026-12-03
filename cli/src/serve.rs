@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::accounts::Accounts;
+use crate::agent_chart::{draw_tokens_per_agent, format_day, Audience};
 use crate::parse_run::read_new_transcript_lines;
 use crate::store::Store;
 
@@ -17,6 +18,9 @@ const SCRIPT_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const SESSION_ROUTE_PREFIX: &str = "/api/session/";
+const NARROWEST_CHART: f64 = 320.0;
+const WIDEST_CHART: f64 = 4000.0;
+const CHART_WIDTH_WHEN_NONE_IS_ASKED: f64 = 760.0;
 
 pub struct Site<'site> {
     pub store: &'site Store,
@@ -93,6 +97,9 @@ impl Site<'_> {
                 .accounts()
                 .and_then(|accounts| accounts.overview())
                 .map(|overview| Reply::json(&overview)),
+            (Method::Get, "/api/tokens-per-agent") => {
+                self.tokens_per_agent_reply(chart_width_asked_in(request.url()))
+            }
             (Method::Get, session_path) if session_path.starts_with(SESSION_ROUTE_PREFIX) => {
                 self.session_reply(&session_path[SESSION_ROUTE_PREFIX.len()..])
             }
@@ -111,6 +118,25 @@ impl Site<'_> {
             Some(session) => Reply::json(&session),
             None => Reply::refusal(404, "reeve holds no session with that id"),
         })
+    }
+
+    fn tokens_per_agent_reply(&self, chart_width: f64) -> Result<Reply, String> {
+        let agent_runs = self.accounts()?.agent_runs()?;
+        let chart = draw_tokens_per_agent(&agent_runs, chart_width, Audience::ThePage);
+        Ok(Reply::json(&json!({
+            "width": chart.width,
+            "svg": chart.svg_for_the_page(),
+            "sessions": chart.sessions.iter().map(|session| json!({
+                "title": session.title,
+                "tokens": session.tokens,
+                "slot": session.slot,
+            })).collect::<Vec<_>>(),
+            "days": chart.days.iter().map(|day| json!({
+                "day": format_day(day.day),
+                "agents": day.agents.len(),
+                "median_tokens": day.median_tokens,
+            })).collect::<Vec<_>>(),
+        })))
     }
 
     fn read_new_lines_reply(&self) -> Result<Reply, String> {
@@ -148,4 +174,17 @@ fn header_value<'request>(
 fn content_type_header(content_type: &'static str) -> Header {
     Header::from_bytes("Content-Type", content_type)
         .unwrap_or_else(|()| unreachable!("a fixed content type is a valid header"))
+}
+
+fn chart_width_asked_in(url: &str) -> f64 {
+    url.split_once('?')
+        .into_iter()
+        .flat_map(|(_, query)| query.split('&'))
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == "width")
+        .and_then(|(_, width)| width.parse::<f64>().ok())
+        .filter(|width| width.is_finite())
+        .map_or(CHART_WIDTH_WHEN_NONE_IS_ASKED, |width| {
+            width.clamp(NARROWEST_CHART, WIDEST_CHART)
+        })
 }

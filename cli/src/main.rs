@@ -2,12 +2,14 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
+use reeve::accounts::Accounts;
 use reeve::board_code::CodeRoots;
 use reeve::board_findings::{fill_board_from_final_reports, Board};
 use reeve::board_server::serve_board_tools;
 use reeve::board_tools::BoardTools;
+use reeve::chart_picture::save_tokens_per_agent_picture;
 use reeve::default_places::{
     store_path_when_none_is_named, transcripts_folder_when_none_is_named,
 };
@@ -64,11 +66,35 @@ enum Command {
         #[arg(long, value_name = "PORT", default_value_t = DEFAULT_SITE_PORT)]
         port: u16,
     },
+    #[command(about = "read new transcript lines, then save a chart of the accounts as a PNG")]
+    Export {
+        #[arg(value_enum, help = "the chart to save")]
+        chart: ExportedChart,
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "where to save the PNG; the chart's name in this folder when left out"
+        )]
+        out: Option<PathBuf>,
+    },
     #[command(about = "a blackboard of what earlier agents found, for later agents to read from")]
     Board {
         #[command(subcommand)]
         board_command: BoardCommand,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ExportedChart {
+    TokensPerAgent,
+}
+
+impl ExportedChart {
+    fn picture_name(self) -> &'static str {
+        match self {
+            ExportedChart::TokensPerAgent => "tokens-per-agent.png",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -115,6 +141,7 @@ fn main() -> ExitCode {
     let outcome = match reeve.command {
         Command::Parse { paths, rebuild } => run_parse(reeve.store, paths, rebuild),
         Command::Serve { paths, port } => run_serve(reeve.store, paths, port),
+        Command::Export { chart, out } => run_export(reeve.store, chart, out),
         Command::Board { board_command } => match board_command {
             BoardCommand::Fill {
                 session,
@@ -174,6 +201,25 @@ fn run_serve(
         port,
     }
     .serve()?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_export(
+    store_path: Option<PathBuf>,
+    chart: ExportedChart,
+    picture_path: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    let store_path = store_path_or_default(store_path)?;
+    let transcript_paths = transcript_paths_or_default(Vec::new())?;
+    let store = open_store(&store_path)?;
+    let parse_run = read_new_transcript_lines(&store, &transcript_paths)?;
+    print_to_standard_output(&format!("{}\n", parse_run.headline()));
+    let picture_path = picture_path.unwrap_or_else(|| PathBuf::from(chart.picture_name()));
+    let agent_runs = Accounts::open(&store_path)?.agent_runs()?;
+    match chart {
+        ExportedChart::TokensPerAgent => save_tokens_per_agent_picture(&agent_runs, &picture_path)?,
+    }
+    print_to_standard_output(&format!("saved {}\n", picture_path.display()));
     Ok(ExitCode::SUCCESS)
 }
 

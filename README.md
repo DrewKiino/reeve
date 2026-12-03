@@ -24,6 +24,8 @@ Reeve reads every transcript under `~/.claude/projects`, then shows the accounts
 
 `reeve parse` reads without serving. `--rebuild` reads everything again, and `--store FILE` keeps the store somewhere else.
 
+`reeve export tokens-per-agent` saves the overview's tokens per agent chart as a PNG, `tokens-per-agent.png` in this folder unless `--out FILE` names another.
+
 ## What it shows
 
 One real session, as reeve accounts for it: 3.9 hours, a main thread and 9 subagents, 880 requests, 216.2M tokens through the model, $117 at API prices.

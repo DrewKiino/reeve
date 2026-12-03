@@ -79,6 +79,15 @@ fn sums_of_what_results_read_again() -> String {
     )
 }
 
+pub struct AgentRun {
+    pub started_ms: i64,
+    pub job: String,
+    pub tokens: i64,
+    pub description: Option<String>,
+    pub session_id: String,
+    pub session_title: Option<String>,
+}
+
 pub struct Accounts {
     connection: Connection,
 }
@@ -138,8 +147,16 @@ impl Accounts {
              ORDER BY session.last_record_ms DESC",
             [],
         )?;
-        let agents = self.rows(
-            &format!(
+        Ok(json!({
+            "totals": totals,
+            "sessions": sessions,
+        }))
+    }
+
+    pub fn agent_runs(&self) -> Result<Vec<AgentRun>, String> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
                 "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
                     SELECT launch.launched_session_id AS session_id,
                            (SELECT first.kind FROM linked_launch AS first
@@ -173,19 +190,34 @@ impl Accounts {
                     JOIN agent ON agent.agent_id = request.agent_id AND agent.is_main_thread = 1
                     GROUP BY launched.session_id
                  )
-                 SELECT started_ms, {job} AS job, tokens, description, session_id
+                 SELECT agent_run.started_ms,
+                        {job} AS job,
+                        agent_run.tokens,
+                        agent_run.description,
+                        agent_run.session_id,
+                        COALESCE(session.custom_title, session.generated_title) AS session_title
                  FROM agent_run
-                 ORDER BY started_ms",
+                 LEFT JOIN session ON session.session_id = agent_run.session_id
+                 ORDER BY agent_run.started_ms",
                 tokens = "request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens",
-                job = job_of_an_agent_kind("kind")
-            ),
-            [],
-        )?;
-        Ok(json!({
-            "totals": totals,
-            "sessions": sessions,
-            "agents": agents,
-        }))
+                job = job_of_an_agent_kind("agent_run.kind")
+            ))
+            .map_err(describe_failure)?;
+        let agent_runs = statement
+            .query_map([], |row| {
+                Ok(AgentRun {
+                    started_ms: row.get(0)?,
+                    job: row.get(1)?,
+                    tokens: row.get(2)?,
+                    description: row.get(3)?,
+                    session_id: row.get(4)?,
+                    session_title: row.get(5)?,
+                })
+            })
+            .map_err(describe_failure)?;
+        agent_runs
+            .collect::<rusqlite::Result<Vec<AgentRun>>>()
+            .map_err(describe_failure)
     }
 
     pub fn list_price_usd_of_a_session(&self, session_id: &str) -> Result<Option<f64>, String> {

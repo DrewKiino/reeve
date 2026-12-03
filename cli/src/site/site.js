@@ -47,8 +47,7 @@ const overviewView = {
   isDescending: true,
   filterText: '',
   showsEverySession: false,
-  agentColourBy: 'job',
-  hiddenAgentSessions: new Set(),
+  tokensPerAgent: null,
 };
 const sessionView = { account: null, everyRowShownFor: new Set() };
 
@@ -162,9 +161,9 @@ function statTiles(tiles) {
   return `<div class="stat-tiles">${tileMarkup}</div>`;
 }
 
-function card(title, detail, body, controlsBesideTheTitle = '') {
+function card(title, detail, body) {
   return `<section class="card">
-    <div class="card-head"><h2 class="card-title">${escapeHtml(title)}</h2>${controlsBesideTheTitle}</div>
+    <h2 class="card-title">${escapeHtml(title)}</h2>
     ${detail ? `<p class="card-detail">${escapeHtml(detail)}</p>` : ''}
     ${body}
   </section>`;
@@ -248,222 +247,26 @@ function seriesLegend() {
   </ul>`;
 }
 
-const AGENT_JOBS = [
-  { job: 'reads', name: 'Reading' },
-  { job: 'reviews', name: 'Reviewing' },
-  { job: 'writes', name: 'Writing' },
-  { job: 'other', name: 'Other' },
-];
-const AGENT_DOT_RADIUS = 2.5;
-const SESSIONS_COLOURED_BY_NAME = 8;
-const SESSION_COLOUR_PAIRS_TOLD_APART = new Set([
-  '1,2', '1,3', '1,4', '1,5', '1,6', '1,7', '1,8', '2,3', '2,4', '2,5', '2,6', '2,7', '3,4',
-  '3,8', '4,5', '4,8', '5,6', '5,8', '6,7', '6,8', '7,8',
-]);
-const SESSION_AREA_PADDING = AGENT_DOT_RADIUS + 3;
-const SHARE_OF_A_DAY_THE_DOTS_SPREAD_OVER = 0.7;
-const SHARE_OF_A_DAY_THE_MEDIAN_SPANS = 0.9;
-const GOLDEN_RATIO_FRACTION = 0.6180339887;
-
-function median(sortedValues) {
-  const middle = Math.floor(sortedValues.length / 2);
-  return sortedValues.length % 2 === 1 ? sortedValues[middle] : (sortedValues[middle - 1] + sortedValues[middle]) / 2;
-}
-
-function localDayStart(unixMilliseconds) {
-  const moment = new Date(unixMilliseconds);
-  return new Date(moment.getFullYear(), moment.getMonth(), moment.getDate()).getTime();
-}
-
-function agentsByLocalDay(agents) {
-  const agentsByDayStart = new Map();
-  for (const agent of agents) {
-    const dayStart = localDayStart(agent.started_ms);
-    agentsByDayStart.set(dayStart, [...(agentsByDayStart.get(dayStart) ?? []), agent]);
-  }
-  const dayStarts = [...agentsByDayStart.keys()];
-  const lastDayStart = Math.max(...dayStarts);
-  const days = [];
-  for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
-    const agentsOfTheDay = (agentsByDayStart.get(cursor.getTime()) ?? []).slice().sort((left, right) => left.tokens - right.tokens);
-    days.push({
-      dayStart: cursor.getTime(),
-      agents: agentsOfTheDay,
-      medianTokens: agentsOfTheDay.length > 0 ? median(agentsOfTheDay.map((agent) => agent.tokens)) : 0,
-    });
-  }
-  return days;
-}
-
-function powersOfTenSpanning(smallest, largest) {
-  const powers = [];
-  for (let exponent = Math.floor(Math.log10(smallest)); exponent <= Math.ceil(Math.log10(largest)); exponent += 1) {
-    powers.push(10 ** exponent);
-  }
-  return powers;
-}
-
-function sessionsThatSpentTheMostThroughAgents(agents, sessions) {
-  const titleOfSession = new Map(sessions.map((session) => [session.session_id, session.title]));
-  const agentsBySession = new Map();
-  for (const agent of agents) {
-    agentsBySession.set(agent.session_id, [...(agentsBySession.get(agent.session_id) ?? []), agent]);
-  }
-  const ranked = [...agentsBySession.entries()]
-    .map(([sessionId, agentsOfTheSession]) => ({
-      sessionId,
-      title: titleOfSession.get(sessionId) || `Untitled session ${sessionId.slice(0, 8)}`,
-      agents: agentsOfTheSession.length,
-      tokens: agentsOfTheSession.reduce((sum, agent) => sum + agent.tokens, 0),
-      firstDayStart: localDayStart(Math.min(...agentsOfTheSession.map((agent) => agent.started_ms))),
-      lastDayStart: localDayStart(Math.max(...agentsOfTheSession.map((agent) => agent.started_ms))),
-    }))
-    .sort((left, right) => right.tokens - left.tokens)
-    .slice(0, SESSIONS_COLOURED_BY_NAME);
-  const coloured = [];
-  for (const session of ranked) {
-    const runsAlongside = coloured.filter((other) => other.firstDayStart <= session.lastDayStart && session.firstDayStart <= other.lastDayStart);
-    const unusedSlots = Array.from({ length: SESSIONS_COLOURED_BY_NAME }, (_, slotPosition) => slotPosition + 1).filter(
-      (slot) => !coloured.some((other) => other.slot === slot),
-    );
-    const toldApartFromEveryOneAlongside = (slot) =>
-      runsAlongside.every((other) => SESSION_COLOUR_PAIRS_TOLD_APART.has([slot, other.slot].sort((left, right) => left - right).join(',')));
-    coloured.push({ ...session, slot: unusedSlots.find(toldApartFromEveryOneAlongside) ?? unusedSlots[0] });
-  }
-  return coloured;
-}
-
-function agentColourSwitch(view) {
-  const segment = (colourBy, name) =>
-    `<button type="button" data-agent-colour-by="${colourBy}" aria-pressed="${view.agentColourBy === colourBy}">${name}</button>`;
-  return `<div class="chart-controls">
-      <span class="control-label">Colour by</span>
-      <span class="segmented">${segment('job', 'Job')}${segment('session', 'Session')}</span>
-    </div>`;
-}
-
-function agentColourLegend(view, colouredSessions) {
-  if (view.agentColourBy === 'job') {
-    return agentJobLegend();
-  }
-  const sessionToggles = colouredSessions
-    .map(
-      (session) => `<li><button type="button" class="session-toggle" data-toggle-agent-session="${escapeHtml(session.sessionId)}" aria-pressed="${!view.hiddenAgentSessions.has(session.sessionId)}">
-        <span class="swatch session-slot-${session.slot}"></span>${escapeHtml(session.title)}
-        <span class="session-tokens">${escapeHtml(formatCompactNumber(session.tokens))}</span>
-      </button></li>`,
-    )
-    .join('');
-  return `<ul class="session-legend">
-      ${sessionToggles}
-      <li><button type="button" class="session-toggle" data-show-agent-sessions="all">Show all</button></li>
-      <li><button type="button" class="session-toggle" data-show-agent-sessions="none">Show none</button></li>
-    </ul>`;
-}
-
-function agentJobLegend() {
-  return `<ul class="legend">${AGENT_JOBS.map(({ job, name }) => `<li><span class="swatch job-${job}"></span>${name}</li>`).join('')}</ul>`;
-}
-
-function tokensPerAgentChart(agents, sessions, view, chartWidth) {
-  if (agents.length === 0) {
+function tokensPerAgentBody(chart) {
+  if (chart.days.length === 0) {
     return '<p class="page-note">No agents in the store yet.</p>';
   }
-  const days = agentsByLocalDay(agents);
-  const plot = plotArea(chartWidth);
-  const colouredSessions = sessionsThatSpentTheMostThroughAgents(agents, sessions);
-  const shownSessionById = new Map(
-    view.agentColourBy === 'session'
-      ? colouredSessions.filter((session) => !view.hiddenAgentSessions.has(session.sessionId)).map((session) => [session.sessionId, session])
-      : [],
-  );
-  const dotClassOf = (agent) => {
-    if (view.agentColourBy === 'job') {
-      return `job-${agent.job}`;
-    }
-    const shownSession = shownSessionById.get(agent.session_id);
-    return shownSession ? `session-slot-${shownSession.slot}` : 'outside-the-shown-sessions';
-  };
-  const ticks = powersOfTenSpanning(Math.max(1, Math.min(...agents.map((agent) => agent.tokens))), Math.max(...agents.map((agent) => agent.tokens)));
-  const logOfLowestTick = Math.log10(ticks[0]);
-  const logSpan = Math.log10(ticks[ticks.length - 1]) - logOfLowestTick;
-  const heightOf = (tokens) => plot.baseline - ((Math.log10(Math.max(tokens, ticks[0])) - logOfLowestTick) / logSpan) * plot.height;
-  const axis = ticks
-    .map((tick, tickPosition) => {
-      const y = pixels(heightOf(tick));
-      return `<line class="${tickPosition === 0 ? 'baseline' : 'gridline'}" x1="${plot.left}" x2="${plot.left + plot.width}" y1="${y}" y2="${y}"></line>
-        <text x="${plot.left - 8}" y="${y + 4}" text-anchor="end">${escapeHtml(formatCompactNumber(tick))}</text>`;
-    })
-    .join('');
-  const bandWidth = plot.width / days.length;
-  const jobName = new Map(AGENT_JOBS.map(({ job, name }) => [job, name]));
-  let lastLabelCenter = -Infinity;
-  const dayMarks = days
-    .map((day, dayPosition) => {
-      const bandLeft = plot.left + dayPosition * bandWidth;
-      const bandCenter = bandLeft + bandWidth / 2;
-      const labelFits = bandCenter - lastLabelCenter >= AXIS_LABEL_MIN_SPACING;
-      if (labelFits) {
-        lastLabelCenter = bandCenter;
-      }
-      const dayLabel = labelFits
-        ? `<text x="${pixels(bandCenter)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
-        : '';
-      const dayTip = [
-        formatWeekdayAndDay(day.dayStart),
-        day.agents.length > 0
-          ? `${formatWholeNumber(day.agents.length)} agents, the middle one spent ${formatCompactNumber(day.medianTokens)} tokens`
-          : 'No agents',
-      ].join('\n');
-      const dayHit = `<rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(dayTip)}"></rect>`;
-      const dots = day.agents
-        .map((agent, agentPosition) => {
-          const spread = ((agentPosition * GOLDEN_RATIO_FRACTION) % 1) - 0.5;
-          const x = bandCenter + spread * bandWidth * SHARE_OF_A_DAY_THE_DOTS_SPREAD_OVER;
-          const tip = [
-            agent.description || 'Untitled agent',
-            `${jobName.get(agent.job)}, ${formatCompactNumber(agent.tokens)} tokens`,
-            formatMoment(agent.started_ms),
-          ].join('\n');
-          return `<circle class="dot ${dotClassOf(agent)}" cx="${pixels(x)}" cy="${pixels(heightOf(agent.tokens))}" r="${AGENT_DOT_RADIUS}" data-tip="${escapeHtml(tip)}"></circle>`;
-        })
-        .join('');
-      const medianHalfWidth = (bandWidth * SHARE_OF_A_DAY_THE_MEDIAN_SPANS) / 2;
-      const medianMark =
-        day.agents.length > 0
-          ? `<line class="median" x1="${pixels(bandCenter - medianHalfWidth)}" x2="${pixels(bandCenter + medianHalfWidth)}" y1="${pixels(heightOf(day.medianTokens))}" y2="${pixels(heightOf(day.medianTokens))}"></line>`
-          : '';
-      const sessionAreas = [...shownSessionById.values()]
-        .map((session) => {
-          const agentsOfTheSession = day.agents.filter((agent) => agent.session_id === session.sessionId);
-          if (agentsOfTheSession.length === 0) {
-            return '';
-          }
-          const top = heightOf(Math.max(...agentsOfTheSession.map((agent) => agent.tokens))) - SESSION_AREA_PADDING;
-          const bottom = heightOf(Math.min(...agentsOfTheSession.map((agent) => agent.tokens))) + SESSION_AREA_PADDING;
-          const areaTip = [
-            session.title,
-            `${formatWholeNumber(agentsOfTheSession.length)} of its agents started ${formatWeekdayAndDay(day.dayStart)}`,
-            `${formatWholeNumber(session.agents)} agents and ${formatCompactNumber(session.tokens)} tokens in all`,
-          ].join('\n');
-          return `<rect class="session-area session-slot-${session.slot}" x="${pixels(bandLeft)}" y="${pixels(top)}" width="${pixels(bandWidth)}" height="${pixels(bottom - top)}" data-tip="${escapeHtml(areaTip)}"></rect>`;
-        })
-        .join('');
-      return { under: `${dayHit}${dayLabel}${sessionAreas}`, over: `${dots}${medianMark}` };
-    });
-  const tableRows = days
+  const legend = `<ul class="legend">${chart.sessions
+    .map(
+      (session) =>
+        `<li><span class="swatch session-slot-${session.slot}"></span><strong>${escapeHtml(session.title)}</strong>${escapeHtml(formatCompactNumber(session.tokens))}</li>`,
+    )
+    .join('')}</ul>`;
+  const tableRows = chart.days
     .map(
       (day) => `<tr>
-        <td>${escapeHtml(formatDay(day.dayStart))}</td>
-        <td class="number">${escapeHtml(formatWholeNumber(day.agents.length))}</td>
-        <td class="number">${day.agents.length > 0 ? escapeHtml(formatCompactNumber(day.medianTokens)) : ''}</td>
+        <td>${escapeHtml(day.day)}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(day.agents))}</td>
+        <td class="number">${day.agents > 0 ? escapeHtml(formatCompactNumber(day.median_tokens)) : ''}</td>
       </tr>`,
     )
     .join('');
-  return `${agentColourLegend(view, colouredSessions)}
-    <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens each agent spent, one dot per agent, by the day it started">
-      ${axis}${dayMarks.map((marks) => marks.under).join('')}${dayMarks.map((marks) => marks.over).join('')}
-    </svg>
+  return `${legend}${chart.svg}
     <details class="table-view">
       <summary>Show as a table</summary>
       <div class="table-scroll"><table>
@@ -471,6 +274,29 @@ function tokensPerAgentChart(agents, sessions, view, chartWidth) {
         <tbody>${tableRows}</tbody>
       </table></div>
     </details>`;
+}
+
+function readTokensPerAgent(chartWidth) {
+  return readJson(`/api/tokens-per-agent?width=${Math.round(chartWidth)}`);
+}
+
+async function redrawTokensPerAgentAtThisWidth() {
+  const chartWidth = Math.round(chartWidthOnPage());
+  if (overviewView.tokensPerAgent && overviewView.tokensPerAgent.width === chartWidth) {
+    return;
+  }
+  try {
+    overviewView.tokensPerAgent = await readTokensPerAgent(chartWidth);
+    const holder = document.getElementById('tokens-per-agent');
+    if (holder) {
+      holder.innerHTML = tokensPerAgentBody(overviewView.tokensPerAgent);
+    }
+  } catch (failure) {
+    const holder = document.getElementById('tokens-per-agent');
+    if (holder) {
+      holder.innerHTML = `<p class="page-note">Reeve could not draw this chart: ${escapeHtml(failure.message)}</p>`;
+    }
+  }
 }
 
 function tokensPerDayChart(hours, chartWidth) {
@@ -1176,8 +1002,7 @@ function overviewPage(overview, view, chartWidth) {
     ${card(
       'Tokens per agent',
       '',
-      tokensPerAgentChart(overview.agents, overview.sessions, view, chartWidth),
-      agentColourSwitch(view),
+      `<div id="tokens-per-agent">${view.tokensPerAgent ? tokensPerAgentBody(view.tokensPerAgent) : ''}</div>`,
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>
@@ -1195,6 +1020,7 @@ function showNote(note) {
 
 function drawOverview() {
   pageElement.innerHTML = overviewPage(overviewView.overview, overviewView, chartWidthOnPage());
+  redrawTokensPerAgentAtThisWidth();
 }
 
 function drawSessionsTable() {
@@ -1229,7 +1055,9 @@ async function showCurrentPage() {
     if (!overviewView.overview) {
       showNote('Reading the accounts');
     }
-    overviewView.overview = await readJson('/api/overview');
+    const [overview, tokensPerAgent] = await Promise.all([readJson('/api/overview'), readTokensPerAgent(chartWidthOnPage())]);
+    overviewView.overview = overview;
+    overviewView.tokensPerAgent = tokensPerAgent;
     drawOverview();
   } catch (failure) {
     showNote(`Reeve could not read the accounts: ${failure.message}`);
@@ -1334,32 +1162,6 @@ function onClick(event) {
     }
     sessionView.everyRowShownFor.add(showAll.dataset.showAll);
     drawSession();
-    return;
-  }
-  const colourBy = event.target.closest('[data-agent-colour-by]');
-  if (colourBy) {
-    overviewView.agentColourBy = colourBy.dataset.agentColourBy;
-    drawOverview();
-    return;
-  }
-  const showAgentSessions = event.target.closest('[data-show-agent-sessions]');
-  if (showAgentSessions) {
-    overviewView.hiddenAgentSessions =
-      showAgentSessions.dataset.showAgentSessions === 'none'
-        ? new Set(sessionsThatSpentTheMostThroughAgents(overviewView.overview.agents, overviewView.overview.sessions).map((session) => session.sessionId))
-        : new Set();
-    drawOverview();
-    return;
-  }
-  const sessionToggle = event.target.closest('[data-toggle-agent-session]');
-  if (sessionToggle) {
-    const sessionId = sessionToggle.dataset.toggleAgentSession;
-    if (overviewView.hiddenAgentSessions.has(sessionId)) {
-      overviewView.hiddenAgentSessions.delete(sessionId);
-    } else {
-      overviewView.hiddenAgentSessions.add(sessionId);
-    }
-    drawOverview();
     return;
   }
   const sessionLink = event.target.closest('[data-session]');
