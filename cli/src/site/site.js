@@ -165,7 +165,7 @@ function statTiles(tiles) {
 function card(title, detail, body) {
   return `<section class="card">
     <h2 class="card-title">${escapeHtml(title)}</h2>
-    <p class="card-detail">${escapeHtml(detail)}</p>
+    ${detail ? `<p class="card-detail">${escapeHtml(detail)}</p>` : ''}
     ${body}
   </section>`;
 }
@@ -1174,7 +1174,7 @@ function overviewPage(overview, view, chartWidth) {
     ${headline}
     ${card(
       'Tokens per agent',
-      'One dot per agent, on the day it started, at the tokens it spent from its first message to its last. The tick across each day marks its middle agent: half spent more, half less. The scale steps by ten times.',
+      '',
       tokensPerAgentChart(overview.agents, overview.sessions, view, chartWidth),
     )}
     <section class="card">
