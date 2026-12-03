@@ -23,6 +23,7 @@ const compactNumberFormat = new Intl.NumberFormat('en-US', { notation: 'compact'
 const dollarFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const percentFormat = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 });
 const dayFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
+const weekdayAndDayFormat = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
 const momentFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 const pageElement = document.getElementById('page');
@@ -109,6 +110,10 @@ function formatMoment(unixMilliseconds) {
 
 function formatDay(unixMilliseconds) {
   return dayFormat.format(new Date(unixMilliseconds));
+}
+
+function formatWeekdayAndDay(unixMilliseconds) {
+  return weekdayAndDayFormat.format(new Date(unixMilliseconds));
 }
 
 function pixels(length) {
@@ -235,22 +240,18 @@ function seriesLegend() {
   </ul>`;
 }
 
-function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
-  const days = sumsByLocalDay(agentTokensByHour, ['tokens', 'requests']);
-  if (days.length === 0) {
-    return '<p class="page-note">No agents in the store yet.</p>';
-  }
+function dayColumnsChart(days, chartWidth, { valueOf, tipLinesOf, columns, ariaLabel }) {
   const plot = plotArea(chartWidth);
-  const ticks = axisTicks(Math.max(...days.map((day) => day.tokens)));
+  const ticks = axisTicks(Math.max(...days.map(valueOf)));
   const largestTick = ticks[ticks.length - 1];
   const bandWidth = plot.width / days.length;
   const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
   const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(1, Math.floor(plot.width / AXIS_LABEL_MIN_SPACING))));
-  const columns = days
+  const columnShapes = days
     .map((day, dayPosition) => {
       const bandLeft = plot.left + dayPosition * bandWidth;
       const columnLeft = bandLeft + (bandWidth - columnWidth) / 2;
-      const height = (day.tokens / largestTick) * plot.height;
+      const height = (valueOf(day) / largestTick) * plot.height;
       const column =
         height > 0
           ? `<path class="column subagents" d="${columnShape(columnLeft, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
@@ -259,7 +260,7 @@ function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
         dayPosition % labelEvery === 0
           ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
           : '';
-      const tip = [formatDay(day.dayStart), `${formatCompactNumber(day.tokens)} tokens in ${formatWholeNumber(day.requests)} requests`].join('\n');
+      const tip = [formatWeekdayAndDay(day.dayStart), ...tipLinesOf(day)].join('\n');
       return `${column}${dayLabel}
         <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
     })
@@ -268,21 +269,90 @@ function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
     .map(
       (day) => `<tr>
         <td>${escapeHtml(formatDay(day.dayStart))}</td>
-        <td class="number">${escapeHtml(formatCompactNumber(day.tokens))}</td>
-        <td class="number">${escapeHtml(formatWholeNumber(day.requests))}</td>
+        ${columns.map((column) => `<td class="number">${escapeHtml(column.cellOf(day))}</td>`).join('')}
       </tr>`,
     )
     .join('');
-  return `<svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens spent by all agents per day">
-      ${valueAxis(plot, ticks)}${columns}
+  return `<svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="${escapeHtml(ariaLabel)}">
+      ${valueAxis(plot, ticks)}${columnShapes}
     </svg>
     <details class="table-view">
       <summary>Show as a table</summary>
       <div class="table-scroll"><table>
-        <thead><tr><th>Day</th><th class="number">Tokens</th><th class="number">Requests</th></tr></thead>
+        <thead><tr><th>Day</th>${columns.map((column) => `<th class="number">${escapeHtml(column.title)}</th>`).join('')}</tr></thead>
         <tbody>${tableRows}</tbody>
       </table></div>
     </details>`;
+}
+
+function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
+  const days = sumsByLocalDay(agentTokensByHour, ['tokens', 'requests']);
+  if (days.length === 0) {
+    return '<p class="page-note">No agents in the store yet.</p>';
+  }
+  return dayColumnsChart(days, chartWidth, {
+    valueOf: (day) => day.tokens,
+    tipLinesOf: (day) => [`${formatCompactNumber(day.tokens)} tokens in ${formatWholeNumber(day.requests)} requests`],
+    columns: [
+      { title: 'Tokens', cellOf: (day) => formatCompactNumber(day.tokens) },
+      { title: 'Requests', cellOf: (day) => formatWholeNumber(day.requests) },
+    ],
+    ariaLabel: 'Tokens spent by all agents per day',
+  });
+}
+
+const AGENT_JOBS = [
+  { job: 'reads', name: 'reading' },
+  { job: 'reviews', name: 'reviewing' },
+  { job: 'writes', name: 'writing' },
+  { job: 'other', name: 'other' },
+];
+
+function tokensPerAgentChart(agentsByHour, chartWidth) {
+  if (agentsByHour.length === 0) {
+    return '<p class="page-note">No agents in the store yet.</p>';
+  }
+  const sumOf = (rows, field) => rows.reduce((sum, row) => sum + row[field], 0);
+  const averageTokensOfAJob = new Map(
+    AGENT_JOBS.map(({ job }) => {
+      const rowsOfTheJob = agentsByHour.filter((row) => row.job === job);
+      return [job, sumOf(rowsOfTheJob, 'tokens') / Math.max(1, sumOf(rowsOfTheJob, 'agents'))];
+    }),
+  );
+  const averageTokensOfAnyAgent = sumOf(agentsByHour, 'tokens') / sumOf(agentsByHour, 'agents');
+  const hourRows = agentsByHour.map((row) => ({
+    ...Object.fromEntries(AGENT_JOBS.map(({ job }) => [job, row.job === job ? row.agents : 0])),
+    hours_since_1970: row.hours_since_1970,
+    agents: row.agents,
+    tokens: row.tokens,
+    tokensExpectedForItsJobs: row.agents * averageTokensOfAJob.get(row.job),
+  }));
+  const days = sumsByLocalDay(hourRows, ['agents', 'tokens', 'tokensExpectedForItsJobs', ...AGENT_JOBS.map(({ job }) => job)]).map((day) => ({
+    ...day,
+    tokensPerAgent: day.agents > 0 ? day.tokens / day.agents : 0,
+    tokensPerAgentForTheJobMix: day.agents > 0 ? (day.tokens / day.tokensExpectedForItsJobs) * averageTokensOfAnyAgent : 0,
+  }));
+  const jobCounts = (day) =>
+    AGENT_JOBS.filter(({ job }) => day[job] > 0)
+      .map(({ job, name }) => `${formatWholeNumber(day[job])} ${name}`)
+      .join(', ');
+  return dayColumnsChart(days, chartWidth, {
+    valueOf: (day) => day.tokensPerAgentForTheJobMix,
+    tipLinesOf: (day) =>
+      day.agents > 0
+        ? [
+            `${formatCompactNumber(day.tokensPerAgentForTheJobMix)} tokens per agent, weighed for its jobs`,
+            `${formatCompactNumber(day.tokensPerAgent)} tokens per agent as spent`,
+            `${formatWholeNumber(day.agents)} agents: ${jobCounts(day)}`,
+          ]
+        : ['No agents'],
+    columns: [
+      { title: 'Agents', cellOf: (day) => formatWholeNumber(day.agents) },
+      { title: 'Tokens per agent', cellOf: (day) => formatCompactNumber(day.tokensPerAgent) },
+      { title: 'Weighed for its jobs', cellOf: (day) => formatCompactNumber(day.tokensPerAgentForTheJobMix) },
+    ],
+    ariaLabel: 'Tokens per agent per day, weighed for the jobs the agents did',
+  });
 }
 
 function tokensPerDayChart(hours, chartWidth) {
@@ -318,7 +388,7 @@ function tokensPerDayChart(hours, chartWidth) {
           ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
           : '';
       const tip = [
-        formatDay(day.dayStart),
+        formatWeekdayAndDay(day.dayStart),
         `Main thread ${formatCompactNumber(day.main_thread_tokens)} tokens in ${formatWholeNumber(day.main_thread_requests)} requests`,
         `Subagents ${formatCompactNumber(day.subagent_tokens)} tokens in ${formatWholeNumber(day.subagent_requests)} requests`,
       ].join('\n');
@@ -989,6 +1059,11 @@ function overviewPage(overview, view, chartWidth) {
       'Tokens spent by agents, per day',
       'Every agent: subagents inside a session, and sessions another session launched. The sessions you talked to are not in it. Days are in your local time.',
       agentTokensPerDayChart(overview.agent_tokens_by_hour, chartWidth),
+    )}
+    ${card(
+      'Tokens per agent, per day',
+      'What one agent spent on average, from its first message to its last, on the day it started. Each day is weighed for its jobs: every agent counts at what its job (reading, reviewing, writing) averages across all days, so a day of mostly writers does not look costlier only for that.',
+      tokensPerAgentChart(overview.agents_by_hour, chartWidth),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>

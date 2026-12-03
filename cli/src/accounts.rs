@@ -14,6 +14,18 @@ const MOST_AGENTS_COUNTED_APART: i64 = 10;
 const COSTLIEST_FILES_LISTED: i64 = 30;
 const LAUNCHED_KINDS_BY_THEIR_NAME_TODAY: [(&str, &str); 2] =
     [("Explore", "explorer"), ("general-purpose", "builder")];
+const JOB_OF_EACH_AGENT_KIND: [(&str, &str); 9] = [
+    ("Explore", "reads"),
+    ("explorer", "reads"),
+    ("challenger", "reads"),
+    ("simplifier", "reads"),
+    ("lean-reviewer", "reviews"),
+    ("reviewer", "reviews"),
+    ("general-purpose", "writes"),
+    ("builder", "writes"),
+    ("spiker", "writes"),
+];
+const JOB_OF_ANY_OTHER_KIND: &str = "other";
 const FIRST_LAUNCH_OF_AN_AGENT: &str =
     "ORDER BY first.continues_an_agent, first.launched_ms LIMIT 1";
 const LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT: &str = "linked_launch AS (
@@ -140,10 +152,48 @@ impl Accounts {
             ),
             [],
         )?;
+        let agents_by_hour = self.rows(
+            &format!(
+                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched_kind AS (
+                    SELECT launch.launched_session_id AS session_id,
+                           (SELECT first.kind FROM linked_launch AS first
+                            WHERE first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS kind
+                    FROM linked_launch AS launch
+                    GROUP BY launch.launched_session_id
+                 ), agent_run AS (
+                    SELECT agent.agent_type AS kind,
+                           SUM({tokens}) AS tokens,
+                           MIN(request.first_entry_ms) AS started_ms
+                    FROM agent JOIN request ON request.agent_id = agent.agent_id
+                    WHERE agent.is_main_thread = 0
+                    GROUP BY agent.agent_id
+                    UNION ALL
+                    SELECT launched_kind.kind,
+                           SUM({tokens}),
+                           MIN(request.first_entry_ms)
+                    FROM launched_kind
+                    JOIN request ON request.session_id = launched_kind.session_id
+                    JOIN agent ON agent.agent_id = request.agent_id AND agent.is_main_thread = 1
+                    GROUP BY launched_kind.session_id
+                 )
+                 SELECT started_ms / {MILLISECONDS_PER_HOUR} AS hours_since_1970,
+                        {job} AS job,
+                        COUNT(*) AS agents,
+                        SUM(tokens) AS tokens
+                 FROM agent_run
+                 GROUP BY hours_since_1970, job
+                 ORDER BY hours_since_1970",
+                tokens = "request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens",
+                job = job_of_an_agent_kind("kind")
+            ),
+            [],
+        )?;
         Ok(json!({
             "totals": totals,
             "sessions": sessions,
             "agent_tokens_by_hour": agent_tokens_by_hour,
+            "agents_by_hour": agents_by_hour,
         }))
     }
 
@@ -628,6 +678,14 @@ fn say_what_the_tool_call_did(costly_tool_call: &mut Value) {
         "what_it_did".to_owned(),
         what_it_did.map_or(Value::Null, Value::String),
     );
+}
+
+fn job_of_an_agent_kind(kind_column: &str) -> String {
+    let jobs: String = JOB_OF_EACH_AGENT_KIND
+        .iter()
+        .map(|(kind, job)| format!(" WHEN '{kind}' THEN '{job}'"))
+        .collect();
+    format!("CASE {kind_column}{jobs} ELSE '{JOB_OF_ANY_OTHER_KIND}' END")
 }
 
 fn launched_kind_as_named_today(kind_column: &str) -> String {
