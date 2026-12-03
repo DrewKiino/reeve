@@ -162,9 +162,9 @@ function statTiles(tiles) {
   return `<div class="stat-tiles">${tileMarkup}</div>`;
 }
 
-function card(title, detail, body) {
+function card(title, detail, body, controlsBesideTheTitle = '') {
   return `<section class="card">
-    <h2 class="card-title">${escapeHtml(title)}</h2>
+    <div class="card-head"><h2 class="card-title">${escapeHtml(title)}</h2>${controlsBesideTheTitle}</div>
     ${detail ? `<p class="card-detail">${escapeHtml(detail)}</p>` : ''}
     ${body}
   </section>`;
@@ -333,31 +333,32 @@ function sessionsThatSpentTheMostThroughAgents(agents, sessions) {
   return coloured;
 }
 
-function agentColourControls(view, colouredSessions) {
+function agentColourSwitch(view) {
   const segment = (colourBy, name) =>
     `<button type="button" data-agent-colour-by="${colourBy}" aria-pressed="${view.agentColourBy === colourBy}">${name}</button>`;
-  const sessionButtons =
-    view.agentColourBy === 'session'
-      ? `<button type="button" class="quiet-button" data-show-agent-sessions="all">Show all</button>
-         <button type="button" class="quiet-button" data-show-agent-sessions="none">Show none</button>`
-      : '';
   return `<div class="chart-controls">
       <span class="control-label">Colour by</span>
       <span class="segmented">${segment('job', 'Job')}${segment('session', 'Session')}</span>
-      ${sessionButtons}
-    </div>
-    ${
-      view.agentColourBy === 'session'
-        ? `<ul class="session-legend">${colouredSessions
-            .map(
-              (session) => `<li><button type="button" class="session-toggle" data-toggle-agent-session="${escapeHtml(session.sessionId)}" aria-pressed="${!view.hiddenAgentSessions.has(session.sessionId)}">
-                <span class="swatch session-slot-${session.slot}"></span>${escapeHtml(session.title)}
-                <span class="session-tokens">${escapeHtml(formatCompactNumber(session.tokens))}</span>
-              </button></li>`,
-            )
-            .join('')}</ul>`
-        : agentJobLegend()
-    }`;
+    </div>`;
+}
+
+function agentColourLegend(view, colouredSessions) {
+  if (view.agentColourBy === 'job') {
+    return agentJobLegend();
+  }
+  const sessionToggles = colouredSessions
+    .map(
+      (session) => `<li><button type="button" class="session-toggle" data-toggle-agent-session="${escapeHtml(session.sessionId)}" aria-pressed="${!view.hiddenAgentSessions.has(session.sessionId)}">
+        <span class="swatch session-slot-${session.slot}"></span>${escapeHtml(session.title)}
+        <span class="session-tokens">${escapeHtml(formatCompactNumber(session.tokens))}</span>
+      </button></li>`,
+    )
+    .join('');
+  return `<ul class="session-legend">
+      ${sessionToggles}
+      <li><button type="button" class="session-toggle" data-show-agent-sessions="all">Show all</button></li>
+      <li><button type="button" class="session-toggle" data-show-agent-sessions="none">Show none</button></li>
+    </ul>`;
 }
 
 function agentJobLegend() {
@@ -459,7 +460,7 @@ function tokensPerAgentChart(agents, sessions, view, chartWidth) {
       </tr>`,
     )
     .join('');
-  return `${agentColourControls(view, colouredSessions)}
+  return `${agentColourLegend(view, colouredSessions)}
     <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens each agent spent, one dot per agent, by the day it started">
       ${axis}${dayMarks.map((marks) => marks.under).join('')}${dayMarks.map((marks) => marks.over).join('')}
     </svg>
@@ -1176,6 +1177,7 @@ function overviewPage(overview, view, chartWidth) {
       'Tokens per agent',
       '',
       tokensPerAgentChart(overview.agents, overview.sessions, view, chartWidth),
+      agentColourSwitch(view),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>

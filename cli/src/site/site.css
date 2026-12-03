@@ -203,6 +203,18 @@ h1 {
   margin-bottom: 16px;
 }
 
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
+  margin-bottom: 12px;
+}
+
+.card-head:has(+ .card-detail) {
+  margin-bottom: 0;
+}
+
 .card-title {
   margin: 0;
   font-size: 16px;
@@ -447,7 +459,6 @@ h1 {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin: 0 0 12px;
   color: var(--ink-secondary);
   font-size: 13px;
 }
