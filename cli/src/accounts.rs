@@ -138,20 +138,6 @@ impl Accounts {
              ORDER BY session.last_record_ms DESC",
             [],
         )?;
-        let agent_tokens_by_hour = self.rows(
-            &format!(
-                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}
-                 SELECT request.first_entry_ms / {MILLISECONDS_PER_HOUR} AS hours_since_1970,
-                        COUNT(*) AS requests,
-                        SUM(request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens) AS tokens
-                 FROM request JOIN agent USING (agent_id)
-                 WHERE agent.is_main_thread = 0
-                    OR request.session_id IN (SELECT launched_session_id FROM linked_launch)
-                 GROUP BY hours_since_1970
-                 ORDER BY hours_since_1970"
-            ),
-            [],
-        )?;
         let agents = self.rows(
             &format!(
                 "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
@@ -198,7 +184,6 @@ impl Accounts {
         Ok(json!({
             "totals": totals,
             "sessions": sessions,
-            "agent_tokens_by_hour": agent_tokens_by_hour,
             "agents": agents,
         }))
     }

@@ -248,76 +248,6 @@ function seriesLegend() {
   </ul>`;
 }
 
-function dayColumnsChart(days, chartWidth, { valueOf, tipLinesOf, columns, ariaLabel }) {
-  const plot = plotArea(chartWidth);
-  const ticks = axisTicks(Math.max(...days.map(valueOf)));
-  const largestTick = ticks[ticks.length - 1];
-  const bandWidth = plot.width / days.length;
-  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
-  const bands = days.map((day, dayPosition) => ({
-    day,
-    bandLeft: plot.left + dayPosition * bandWidth,
-    bandWidth,
-    columnLeft: plot.left + dayPosition * bandWidth + (bandWidth - columnWidth) / 2,
-    columnWidth,
-  }));
-  let lastLabelCenter = -Infinity;
-  const columnShapes = bands
-    .map(({ day, bandLeft, bandWidth, columnLeft, columnWidth }) => {
-      const height = (valueOf(day) / largestTick) * plot.height;
-      const column =
-        height > 0
-          ? `<path class="column subagents" d="${columnShape(columnLeft, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
-          : '';
-      const bandCenter = bandLeft + bandWidth / 2;
-      const labelFits = bandCenter - lastLabelCenter >= AXIS_LABEL_MIN_SPACING;
-      if (labelFits) {
-        lastLabelCenter = bandCenter;
-      }
-      const dayLabel = labelFits
-        ? `<text x="${pixels(bandCenter)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
-        : '';
-      const tip = [formatWeekdayAndDay(day.dayStart), ...tipLinesOf(day)].join('\n');
-      return `${column}${dayLabel}
-        <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
-    })
-    .join('');
-  const tableRows = days
-    .map(
-      (day) => `<tr>
-        <td>${escapeHtml(formatDay(day.dayStart))}</td>
-        ${columns.map((column) => `<td class="number">${escapeHtml(column.cellOf(day))}</td>`).join('')}
-      </tr>`,
-    )
-    .join('');
-  return `<svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="${escapeHtml(ariaLabel)}">
-      ${valueAxis(plot, ticks)}${columnShapes}
-    </svg>
-    <details class="table-view">
-      <summary>Show as a table</summary>
-      <div class="table-scroll"><table>
-        <thead><tr><th>Day</th>${columns.map((column) => `<th class="number">${escapeHtml(column.title)}</th>`).join('')}</tr></thead>
-        <tbody>${tableRows}</tbody>
-      </table></div>
-    </details>`;
-}
-
-function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
-  const days = sumsByLocalDay(agentTokensByHour, ['tokens', 'requests']);
-  if (days.length === 0) {
-    return '<p class="page-note">No agents in the store yet.</p>';
-  }
-  return dayColumnsChart(days, chartWidth, {
-    valueOf: (day) => day.tokens,
-    tipLinesOf: (day) => [`${formatCompactNumber(day.tokens)} tokens in ${formatWholeNumber(day.requests)} requests`],
-    columns: [
-      { title: 'Tokens', cellOf: (day) => formatCompactNumber(day.tokens) },
-      { title: 'Requests', cellOf: (day) => formatWholeNumber(day.requests) },
-    ],
-    ariaLabel: 'Tokens spent by all agents per day',
-  });
-}
-
 const AGENT_JOBS = [
   { job: 'reads', name: 'Reading' },
   { job: 'reviews', name: 'Reviewing' },
@@ -1242,11 +1172,6 @@ function overviewPage(overview, view, chartWidth) {
       <p class="page-detail">Every Claude Code transcript reeve has read on this machine.</p>
     </div>
     ${headline}
-    ${card(
-      'Tokens spent by agents, per day',
-      'Every agent: subagents inside a session, and sessions another session launched. The sessions you talked to are not in it. Days are in your local time.',
-      agentTokensPerDayChart(overview.agent_tokens_by_hour, chartWidth),
-    )}
     ${card(
       'Tokens per agent',
       'One dot per agent, on the day it started, at the tokens it spent from its first message to its last. The tick across each day marks its middle agent: half spent more, half less. The scale steps by ten times.',
