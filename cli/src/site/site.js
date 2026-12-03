@@ -240,26 +240,52 @@ function seriesLegend() {
   </ul>`;
 }
 
-function dayColumnsChart(days, chartWidth, { valueOf, tipLinesOf, columns, ariaLabel }) {
+function equalBands(days, plot) {
+  const bandWidth = plot.width / days.length;
+  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
+  return days.map((day, dayPosition) => ({
+    day,
+    bandLeft: plot.left + dayPosition * bandWidth,
+    bandWidth,
+    columnLeft: plot.left + dayPosition * bandWidth + (bandWidth - columnWidth) / 2,
+    columnWidth,
+  }));
+}
+
+function bandsAsWideAsTheirShare(days, plot, shareOf) {
+  const shownDays = days.filter((day) => shareOf(day) > 0);
+  const widthForColumns = plot.width - SURFACE_GAP * shownDays.length;
+  const allShares = shownDays.reduce((sum, day) => sum + shareOf(day), 0);
+  let bandLeft = plot.left;
+  return shownDays.map((day) => {
+    const columnWidth = Math.max(1, (widthForColumns * shareOf(day)) / allShares);
+    const band = { day, bandLeft, bandWidth: columnWidth + SURFACE_GAP, columnLeft: bandLeft + SURFACE_GAP / 2, columnWidth };
+    bandLeft += band.bandWidth;
+    return band;
+  });
+}
+
+function dayColumnsChart(days, chartWidth, { valueOf, widthShareOf, tipLinesOf, columns, ariaLabel }) {
   const plot = plotArea(chartWidth);
   const ticks = axisTicks(Math.max(...days.map(valueOf)));
   const largestTick = ticks[ticks.length - 1];
-  const bandWidth = plot.width / days.length;
-  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
-  const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(1, Math.floor(plot.width / AXIS_LABEL_MIN_SPACING))));
-  const columnShapes = days
-    .map((day, dayPosition) => {
-      const bandLeft = plot.left + dayPosition * bandWidth;
-      const columnLeft = bandLeft + (bandWidth - columnWidth) / 2;
+  const bands = widthShareOf ? bandsAsWideAsTheirShare(days, plot, widthShareOf) : equalBands(days, plot);
+  let lastLabelCenter = -Infinity;
+  const columnShapes = bands
+    .map(({ day, bandLeft, bandWidth, columnLeft, columnWidth }) => {
       const height = (valueOf(day) / largestTick) * plot.height;
       const column =
         height > 0
           ? `<path class="column subagents" d="${columnShape(columnLeft, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
           : '';
-      const dayLabel =
-        dayPosition % labelEvery === 0
-          ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
-          : '';
+      const bandCenter = bandLeft + bandWidth / 2;
+      const labelFits = bandCenter - lastLabelCenter >= AXIS_LABEL_MIN_SPACING;
+      if (labelFits) {
+        lastLabelCenter = bandCenter;
+      }
+      const dayLabel = labelFits
+        ? `<text x="${pixels(bandCenter)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
+        : '';
       const tip = [formatWeekdayAndDay(day.dayStart), ...tipLinesOf(day)].join('\n');
       return `${column}${dayLabel}
         <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
@@ -338,6 +364,7 @@ function tokensPerAgentChart(agentsByHour, chartWidth) {
       .join(', ');
   return dayColumnsChart(days, chartWidth, {
     valueOf: (day) => day.tokensPerAgentForTheJobMix,
+    widthShareOf: (day) => day.agents,
     tipLinesOf: (day) =>
       day.agents > 0
         ? [
@@ -1062,7 +1089,7 @@ function overviewPage(overview, view, chartWidth) {
     )}
     ${card(
       'Tokens per agent, per day',
-      'What one agent spent on average, from its first message to its last, on the day it started. Each day is weighed for its jobs: every agent counts at what its job (reading, reviewing, writing) averages across all days, so a day of mostly writers does not look costlier only for that.',
+      'What one agent spent on average, from its first message to its last, on the day it started. Each column is as wide as the agents that started that day. Each day is weighed for its jobs: every agent counts at what its job (reading, reviewing, writing) averages across all days, so a day of mostly writers does not look costlier only for that.',
       tokensPerAgentChart(overview.agents_by_hour, chartWidth),
     )}
     <section class="card">
