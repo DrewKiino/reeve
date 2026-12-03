@@ -13,6 +13,7 @@ pub mod parse_run;
 mod rereading;
 pub mod serve;
 mod shell_command;
+mod squire_runs;
 pub mod store;
 mod timestamp;
 mod transcript_files;

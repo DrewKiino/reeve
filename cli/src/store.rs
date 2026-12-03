@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS agent_launch (
 );
 CREATE INDEX IF NOT EXISTS agent_launch_by_launched_session ON agent_launch (launched_session_id);
 CREATE INDEX IF NOT EXISTS agent_launch_by_session ON agent_launch (session_id);
+CREATE TABLE IF NOT EXISTS squire_run (
+    session_id TEXT PRIMARY KEY,
+    kind TEXT,
+    description TEXT
+);
 ";
 
 const STORE_SCHEMA: &str = "
@@ -225,7 +230,7 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 14] = [
+const COUNTED_TABLES: [&str; 15] = [
     "transcript_file",
     "session",
     "agent",
@@ -240,6 +245,7 @@ const COUNTED_TABLES: [&str; 14] = [
     "context_piece",
     "result_reread",
     "agent_launch",
+    "squire_run",
 ];
 
 pub struct Store {
@@ -343,6 +349,19 @@ pub struct AgentLaunchRow<'row> {
     pub kind: Option<&'row str>,
     pub description: Option<&'row str>,
     pub continues_an_agent: bool,
+    pub launched_ms: i64,
+}
+
+pub struct SquireRunRow<'row> {
+    pub session_id: &'row str,
+    pub kind: Option<&'row str>,
+    pub description: Option<&'row str>,
+}
+
+pub struct UnlinkedLaunch {
+    pub tool_call_id: String,
+    pub kind: Option<String>,
+    pub description: Option<String>,
     pub launched_ms: i64,
 }
 
@@ -886,6 +905,69 @@ impl Store {
             .and_then(|mut statement| statement.execute(params![tool_call_id, launched_session_id]))
             .or_say("recording which session an agent launch started")?;
         Ok(())
+    }
+
+    pub fn insert_squire_run(&self, squire_run: &SquireRunRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO squire_run (session_id, kind, description) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    squire_run.session_id,
+                    squire_run.kind,
+                    squire_run.description
+                ])
+            })
+            .or_say("recording a squire run")?;
+        Ok(())
+    }
+
+    pub fn first_launches_without_their_agent(&self) -> Result<Vec<UnlinkedLaunch>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT tool_call_id, kind, description, launched_ms FROM agent_launch
+                 WHERE launched_session_id IS NULL AND continues_an_agent = 0
+                 ORDER BY launched_ms",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok(UnlinkedLaunch {
+                            tool_call_id: row.get(0)?,
+                            kind: row.get(1)?,
+                            description: row.get(2)?,
+                            launched_ms: row.get(3)?,
+                        })
+                    })?
+                    .collect()
+            })
+            .or_say("listing agent launches without their agent")
+    }
+
+    pub fn earliest_unclaimed_squire_run_after(
+        &self,
+        launch: &UnlinkedLaunch,
+    ) -> Result<Option<String>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT squire_run.session_id FROM squire_run
+                 JOIN session ON session.session_id = squire_run.session_id
+                 WHERE squire_run.kind IS ?1 AND squire_run.description IS ?2
+                   AND session.first_record_ms >= ?3
+                   AND NOT EXISTS (SELECT 1 FROM agent_launch WHERE launched_session_id = squire_run.session_id)
+                 ORDER BY session.first_record_ms LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(
+                        params![launch.kind, launch.description, launch.launched_ms],
+                        |row| row.get(0),
+                    )
+                    .optional()
+            })
+            .or_say("finding the squire run an agent launch started")
     }
 
     pub fn insert_prompt(&self, prompt: &PromptRow) -> Result<(), String> {

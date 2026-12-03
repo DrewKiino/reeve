@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::attribution::attribute_agent;
+use crate::default_places::squire_runs_folder;
 use crate::parse::{parse_transcript_file, RecordHandling};
 use crate::rereading::measure_rereading;
+use crate::squire_runs::link_launches_through_squire_runs;
 use crate::store::Store;
 use crate::transcript_files::transcript_files_under;
 
@@ -84,6 +86,11 @@ pub fn read_new_transcript_lines(
             run.files_that_failed += 1;
             eprintln!("reeve: {failure}");
         }
+    }
+    if let Err(failure) = squire_runs_folder().and_then(|squire_runs_folder| {
+        link_launches_through_squire_runs(store, &squire_runs_folder)
+    }) {
+        eprintln!("reeve: {failure}");
     }
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)

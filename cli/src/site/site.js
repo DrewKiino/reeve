@@ -403,42 +403,71 @@ function launchedAgentsTable(launchedAgents) {
     </table></div>`;
 }
 
-function agentsByLauncherTable(launcherRows) {
-  const launchers = [...new Set(launcherRows.map((row) => row.launcher))];
-  const totalOf = (launcher) => {
-    const rows = launcherRows.filter((row) => row.launcher === launcher);
-    const runs = rows.reduce((sum, row) => sum + row.runs, 0);
+function changeFromBefore(before, after) {
+  if (!before || !after) {
+    return '';
+  }
+  const share = Math.round((Math.abs(after - before) / before) * 100);
+  return after <= before ? `${share}% fewer` : `${share}% more`;
+}
+
+function rolesSquireReplacedTable(roleRows, squireKindsByRole) {
+  const sideOf = (rows) => {
+    const agents = rows.reduce((sum, row) => sum + row.agents, 0);
     return {
-      launcher,
-      kind: 'All kinds',
-      runs,
+      agents,
       requests: rows.reduce((sum, row) => sum + row.requests, 0),
       tokens: rows.reduce((sum, row) => sum + row.tokens, 0),
-      average_starting_context_tokens: rows.reduce((sum, row) => sum + row.average_starting_context_tokens * row.runs, 0) / Math.max(1, runs),
-      first_run_ms: Math.min(...rows.map((row) => row.first_run_ms)),
-      last_run_ms: Math.max(...rows.map((row) => row.last_run_ms)),
+      startingContext: rows.reduce((sum, row) => sum + row.average_starting_context_tokens * row.agents, 0) / Math.max(1, agents),
     };
   };
-  const rowMarkup = (row, isTotal) => `<tr${isTotal ? ' class="total-row"' : ''}>
-      <td><div class="row-name">${escapeHtml(isTotal ? row.launcher : row.kind)}</div>${isTotal ? `<div class="row-detail">${escapeHtml(formatDay(row.first_run_ms))} to ${escapeHtml(formatDay(row.last_run_ms))}</div>` : ''}</td>
-      <td class="number">${escapeHtml(formatWholeNumber(row.runs))}</td>
-      <td class="number">${escapeHtml(formatCompactNumber(row.tokens / Math.max(1, row.requests)))}</td>
-      <td class="number">${escapeHtml(formatWholeNumber(Math.round(row.requests / Math.max(1, row.runs))))}</td>
-      <td class="number">${escapeHtml(formatCompactNumber(row.tokens / Math.max(1, row.runs)))}</td>
-      <td class="number">${escapeHtml(formatCompactNumber(row.average_starting_context_tokens))}</td>
+  const beforeAndAfter = (role) => ({
+    before: sideOf(roleRows.filter((row) => row.launcher !== 'squire' && (!role || row.role === role))),
+    after: sideOf(roleRows.filter((row) => row.launcher === 'squire' && (!role || row.role === role))),
+  });
+  const perAgent = (side) => side.tokensPerAgent ?? side.tokens / Math.max(1, side.agents);
+  const perRequest = (side) => side.tokens / Math.max(1, side.requests);
+  const shownOrDash = (side, value, format) => (side.agents > 0 ? format(value) : 'none yet');
+  const rowMarkup = (name, detail, { before, after }, isTotal) => `<tr${isTotal ? ' class="total-row"' : ''}>
+      <td><div class="row-name">${escapeHtml(name)}</div><div class="row-detail">${escapeHtml(detail)}</div></td>
+      <td class="number">${escapeHtml(formatWholeNumber(before.agents))} → ${escapeHtml(formatWholeNumber(after.agents))}</td>
+      <td class="number">${escapeHtml(formatCompactNumber(perAgent(before)))} → ${escapeHtml(shownOrDash(after, perAgent(after), formatCompactNumber))}</td>
+      <td class="number"><strong>${escapeHtml(changeFromBefore(perAgent(before), after.agents > 0 ? perAgent(after) : 0))}</strong></td>
+      <td class="number">${escapeHtml(formatCompactNumber(perRequest(before)))} → ${escapeHtml(shownOrDash(after, perRequest(after), formatCompactNumber))}</td>
+      <td class="number"><strong>${escapeHtml(changeFromBefore(perRequest(before), after.agents > 0 ? perRequest(after) : 0))}</strong></td>
+      <td class="number">${escapeHtml(formatCompactNumber(before.startingContext))} → ${escapeHtml(shownOrDash(after, after.startingContext, formatCompactNumber))}</td>
     </tr>`;
-  const bodyRows = launchers
-    .map((launcher) => {
-      const kindRows = launcherRows.filter((row) => row.launcher === launcher);
-      return rowMarkup(totalOf(launcher), true) + kindRows.map((row) => rowMarkup(row, false)).join('');
-    })
+  const roleMarkup = squireKindsByRole
+    .map(({ role, squire_kinds: squireKinds }) => rowMarkup(role, `now ${squireKinds.join(', ')}`, beforeAndAfter(role), false))
     .join('');
+  const allRoles = beforeAndAfter(null);
+  const comparedRoles = squireKindsByRole.map(({ role }) => beforeAndAfter(role)).filter(({ after }) => after.agents > 0);
+  const beforeAgentsCompared = comparedRoles.reduce((sum, { before }) => sum + before.agents, 0);
+  const beforeRequestsCompared = comparedRoles.reduce((sum, { before }) => sum + before.requests, 0);
+  const afterAtTheAgentToolsMix = {
+    agents: allRoles.after.agents,
+    requests: beforeRequestsCompared,
+    tokens: comparedRoles.reduce((sum, { before, after }) => sum + before.requests * perRequest(after), 0),
+    startingContext: comparedRoles.reduce((sum, { before, after }) => sum + before.agents * after.startingContext, 0) / Math.max(1, beforeAgentsCompared),
+  };
+  const tokensPerAgentAtTheAgentToolsMix =
+    comparedRoles.reduce((sum, { before, after }) => sum + before.agents * perAgent(after), 0) / Math.max(1, beforeAgentsCompared);
+  const totalRow = {
+    before: allRoles.before,
+    after: { ...afterAtTheAgentToolsMix, tokensPerAgent: tokensPerAgentAtTheAgentToolsMix },
+  };
+  const totalMarkup = rowMarkup(
+    `All ${formatWholeNumber(squireKindsByRole.length)} roles`,
+    "squire's cost in each role, weighed by how often the Agent tool filled it",
+    totalRow,
+    true,
+  );
   return `<div class="table-scroll"><table>
       <thead><tr>
-        <th>Launched by, and kind</th><th class="number">Agents</th><th class="number">Tokens per request</th>
-        <th class="number">Requests per agent</th><th class="number">Tokens per agent</th><th class="number">Starting context</th>
+        <th>Role</th><th class="number">Agents</th><th class="number">Tokens per agent</th><th class="number"></th>
+        <th class="number">Tokens per request</th><th class="number"></th><th class="number">Starting context</th>
       </tr></thead>
-      <tbody>${bodyRows}</tbody>
+      <tbody>${roleMarkup}${totalMarkup}</tbody>
     </table></div>`;
 }
 
@@ -987,9 +1016,9 @@ function overviewPage(overview, view, chartWidth) {
     ${headline}
     ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
     ${card(
-      'Agents, by what launched them',
-      "The Agent tool runs an agent inside the session that launched it; squire runs each agent as a session of its own. Starting context is the size of an agent's first request.",
-      agentsByLauncherTable(overview.agents_by_launcher),
+      'Tokens per agent, before and after squire',
+      "Each row is a role the Agent tool used to fill and the squire kinds that fill it now, before → after. The two sides did different work, so this is how each role spends in real use; the same jobs replayed both ways are in reeve's tests. Starting context is the size of an agent's first request.",
+      rolesSquireReplacedTable(overview.roles_squire_replaced, overview.squire_kinds_by_role),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>
