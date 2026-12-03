@@ -16,6 +16,14 @@
   --job-reviews: #f47230;
   --job-writes: #00b894;
   --job-other: #9c9c9c;
+  --session-1: #257de0;
+  --session-2: #f47230;
+  --session-3: #00b894;
+  --session-4: #f2a600;
+  --session-5: #ee7fac;
+  --session-6: #008a17;
+  --session-7: #6a4ce2;
+  --session-8: #ec4647;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -37,6 +45,14 @@
     --job-reviews: #e76624;
     --job-writes: #00a888;
     --job-other: #666666;
+    --session-1: #338ced;
+    --session-2: #e76624;
+    --session-3: #00a888;
+    --session-4: #d28e05;
+    --session-5: #e24d8b;
+    --session-6: #0aac23;
+    --session-7: #9887ef;
+    --session-8: #eb6263;
   }
 }
 
@@ -329,6 +345,174 @@ h1 {
 
 .chart .dot.job-other {
   fill: var(--job-other);
+}
+
+.swatch.session-slot-1 {
+  background: var(--session-1);
+}
+
+.chart .dot.session-slot-1,
+.chart .session-area.session-slot-1 {
+  fill: var(--session-1);
+  stroke: var(--session-1);
+}
+
+.swatch.session-slot-2 {
+  background: var(--session-2);
+}
+
+.chart .dot.session-slot-2,
+.chart .session-area.session-slot-2 {
+  fill: var(--session-2);
+  stroke: var(--session-2);
+}
+
+.swatch.session-slot-3 {
+  background: var(--session-3);
+}
+
+.chart .dot.session-slot-3,
+.chart .session-area.session-slot-3 {
+  fill: var(--session-3);
+  stroke: var(--session-3);
+}
+
+.swatch.session-slot-4 {
+  background: var(--session-4);
+}
+
+.chart .dot.session-slot-4,
+.chart .session-area.session-slot-4 {
+  fill: var(--session-4);
+  stroke: var(--session-4);
+}
+
+.swatch.session-slot-5 {
+  background: var(--session-5);
+}
+
+.chart .dot.session-slot-5,
+.chart .session-area.session-slot-5 {
+  fill: var(--session-5);
+  stroke: var(--session-5);
+}
+
+.swatch.session-slot-6 {
+  background: var(--session-6);
+}
+
+.chart .dot.session-slot-6,
+.chart .session-area.session-slot-6 {
+  fill: var(--session-6);
+  stroke: var(--session-6);
+}
+
+.swatch.session-slot-7 {
+  background: var(--session-7);
+}
+
+.chart .dot.session-slot-7,
+.chart .session-area.session-slot-7 {
+  fill: var(--session-7);
+  stroke: var(--session-7);
+}
+
+.swatch.session-slot-8 {
+  background: var(--session-8);
+}
+
+.chart .dot.session-slot-8,
+.chart .session-area.session-slot-8 {
+  fill: var(--session-8);
+  stroke: var(--session-8);
+}
+
+.chart .dot.outside-the-shown-sessions {
+  fill: var(--neutral-bar);
+  fill-opacity: 0.4;
+}
+
+.chart .dot[class*='session-slot-'] {
+  stroke: var(--surface);
+}
+
+.chart .session-area {
+  fill-opacity: 0.14;
+  stroke-opacity: 0.5;
+  stroke-width: 1;
+}
+
+.chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+}
+
+.chart-controls .control-label {
+  margin-right: 2px;
+}
+
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.segmented button {
+  font: inherit;
+  color: var(--ink-secondary);
+  background: var(--surface);
+  border: 0;
+  padding: 4px 12px;
+  cursor: pointer;
+}
+
+.segmented button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--hover-wash);
+}
+
+.session-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.session-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.session-toggle[aria-pressed='false'] {
+  color: var(--ink-secondary);
+}
+
+.session-toggle[aria-pressed='false'] .swatch {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--baseline);
+}
+
+.session-toggle .session-tokens {
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .chart .median {

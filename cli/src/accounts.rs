@@ -161,7 +161,10 @@ impl Accounts {
                             {FIRST_LAUNCH_OF_AN_AGENT}) AS kind,
                            (SELECT first.description FROM linked_launch AS first
                             WHERE first.launched_session_id = launch.launched_session_id
-                            {FIRST_LAUNCH_OF_AN_AGENT}) AS description
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS description,
+                           (SELECT first.session_id FROM linked_launch AS first
+                            WHERE first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS launching_session_id
                     FROM linked_launch AS launch
                     GROUP BY launch.launched_session_id
                  ), agent_run AS (
@@ -176,7 +179,7 @@ impl Accounts {
                     UNION ALL
                     SELECT launched.kind,
                            launched.description,
-                           launched.session_id,
+                           launched.launching_session_id,
                            SUM({tokens}),
                            MIN(request.first_entry_ms)
                     FROM launched

@@ -41,7 +41,15 @@ const SESSION_COLUMNS = [
   { key: 'harness_cost_usd', label: 'Cost at API prices', isNumber: true },
 ];
 
-const overviewView = { overview: null, sortKey: 'tokens', isDescending: true, filterText: '', showsEverySession: false };
+const overviewView = {
+  overview: null,
+  sortKey: 'tokens',
+  isDescending: true,
+  filterText: '',
+  showsEverySession: false,
+  agentColourBy: 'job',
+  hiddenAgentSessions: new Set(),
+};
 const sessionView = { account: null, everyRowShownFor: new Set() };
 
 const PIECE_KINDS = new Map([
@@ -317,6 +325,12 @@ const AGENT_JOBS = [
   { job: 'other', name: 'Other' },
 ];
 const AGENT_DOT_RADIUS = 2.5;
+const SESSIONS_COLOURED_BY_NAME = 8;
+const SESSION_COLOUR_PAIRS_TOLD_APART = new Set([
+  '1,2', '1,3', '1,4', '1,5', '1,6', '1,7', '1,8', '2,3', '2,4', '2,5', '2,6', '2,7', '3,4',
+  '3,8', '4,5', '4,8', '5,6', '5,8', '6,7', '6,8', '7,8',
+]);
+const SESSION_AREA_PADDING = AGENT_DOT_RADIUS + 3;
 const SHARE_OF_A_DAY_THE_DOTS_SPREAD_OVER = 0.7;
 const SHARE_OF_A_DAY_THE_MEDIAN_SPANS = 0.9;
 const GOLDEN_RATIO_FRACTION = 0.6180339887;
@@ -359,16 +373,86 @@ function powersOfTenSpanning(smallest, largest) {
   return powers;
 }
 
+function sessionsThatSpentTheMostThroughAgents(agents, sessions) {
+  const titleOfSession = new Map(sessions.map((session) => [session.session_id, session.title]));
+  const agentsBySession = new Map();
+  for (const agent of agents) {
+    agentsBySession.set(agent.session_id, [...(agentsBySession.get(agent.session_id) ?? []), agent]);
+  }
+  const ranked = [...agentsBySession.entries()]
+    .map(([sessionId, agentsOfTheSession]) => ({
+      sessionId,
+      title: titleOfSession.get(sessionId) || `Untitled session ${sessionId.slice(0, 8)}`,
+      agents: agentsOfTheSession.length,
+      tokens: agentsOfTheSession.reduce((sum, agent) => sum + agent.tokens, 0),
+      firstDayStart: localDayStart(Math.min(...agentsOfTheSession.map((agent) => agent.started_ms))),
+      lastDayStart: localDayStart(Math.max(...agentsOfTheSession.map((agent) => agent.started_ms))),
+    }))
+    .sort((left, right) => right.tokens - left.tokens)
+    .slice(0, SESSIONS_COLOURED_BY_NAME);
+  const coloured = [];
+  for (const session of ranked) {
+    const runsAlongside = coloured.filter((other) => other.firstDayStart <= session.lastDayStart && session.firstDayStart <= other.lastDayStart);
+    const unusedSlots = Array.from({ length: SESSIONS_COLOURED_BY_NAME }, (_, slotPosition) => slotPosition + 1).filter(
+      (slot) => !coloured.some((other) => other.slot === slot),
+    );
+    const toldApartFromEveryOneAlongside = (slot) =>
+      runsAlongside.every((other) => SESSION_COLOUR_PAIRS_TOLD_APART.has([slot, other.slot].sort((left, right) => left - right).join(',')));
+    coloured.push({ ...session, slot: unusedSlots.find(toldApartFromEveryOneAlongside) ?? unusedSlots[0] });
+  }
+  return coloured;
+}
+
+function agentColourControls(view, colouredSessions) {
+  const segment = (colourBy, name) =>
+    `<button type="button" data-agent-colour-by="${colourBy}" aria-pressed="${view.agentColourBy === colourBy}">${name}</button>`;
+  const sessionButtons =
+    view.agentColourBy === 'session'
+      ? `<button type="button" class="quiet-button" data-show-agent-sessions="all">Show all</button>
+         <button type="button" class="quiet-button" data-show-agent-sessions="none">Show none</button>`
+      : '';
+  return `<div class="chart-controls">
+      <span class="control-label">Colour by</span>
+      <span class="segmented">${segment('job', 'Job')}${segment('session', 'Session')}</span>
+      ${sessionButtons}
+    </div>
+    ${
+      view.agentColourBy === 'session'
+        ? `<ul class="session-legend">${colouredSessions
+            .map(
+              (session) => `<li><button type="button" class="session-toggle" data-toggle-agent-session="${escapeHtml(session.sessionId)}" aria-pressed="${!view.hiddenAgentSessions.has(session.sessionId)}">
+                <span class="swatch session-slot-${session.slot}"></span>${escapeHtml(session.title)}
+                <span class="session-tokens">${escapeHtml(formatCompactNumber(session.tokens))}</span>
+              </button></li>`,
+            )
+            .join('')}</ul>`
+        : agentJobLegend()
+    }`;
+}
+
 function agentJobLegend() {
   return `<ul class="legend">${AGENT_JOBS.map(({ job, name }) => `<li><span class="swatch job-${job}"></span>${name}</li>`).join('')}</ul>`;
 }
 
-function tokensPerAgentChart(agents, chartWidth) {
+function tokensPerAgentChart(agents, sessions, view, chartWidth) {
   if (agents.length === 0) {
     return '<p class="page-note">No agents in the store yet.</p>';
   }
   const days = agentsByLocalDay(agents);
   const plot = plotArea(chartWidth);
+  const colouredSessions = sessionsThatSpentTheMostThroughAgents(agents, sessions);
+  const shownSessionById = new Map(
+    view.agentColourBy === 'session'
+      ? colouredSessions.filter((session) => !view.hiddenAgentSessions.has(session.sessionId)).map((session) => [session.sessionId, session])
+      : [],
+  );
+  const dotClassOf = (agent) => {
+    if (view.agentColourBy === 'job') {
+      return `job-${agent.job}`;
+    }
+    const shownSession = shownSessionById.get(agent.session_id);
+    return shownSession ? `session-slot-${shownSession.slot}` : 'outside-the-shown-sessions';
+  };
   const ticks = powersOfTenSpanning(Math.max(1, Math.min(...agents.map((agent) => agent.tokens))), Math.max(...agents.map((agent) => agent.tokens)));
   const logOfLowestTick = Math.log10(ticks[0]);
   const logSpan = Math.log10(ticks[ticks.length - 1]) - logOfLowestTick;
@@ -410,7 +494,7 @@ function tokensPerAgentChart(agents, chartWidth) {
             `${jobName.get(agent.job)}, ${formatCompactNumber(agent.tokens)} tokens`,
             formatMoment(agent.started_ms),
           ].join('\n');
-          return `<circle class="dot job-${agent.job}" cx="${pixels(x)}" cy="${pixels(heightOf(agent.tokens))}" r="${AGENT_DOT_RADIUS}" data-tip="${escapeHtml(tip)}"></circle>`;
+          return `<circle class="dot ${dotClassOf(agent)}" cx="${pixels(x)}" cy="${pixels(heightOf(agent.tokens))}" r="${AGENT_DOT_RADIUS}" data-tip="${escapeHtml(tip)}"></circle>`;
         })
         .join('');
       const medianHalfWidth = (bandWidth * SHARE_OF_A_DAY_THE_MEDIAN_SPANS) / 2;
@@ -418,7 +502,23 @@ function tokensPerAgentChart(agents, chartWidth) {
         day.agents.length > 0
           ? `<line class="median" x1="${pixels(bandCenter - medianHalfWidth)}" x2="${pixels(bandCenter + medianHalfWidth)}" y1="${pixels(heightOf(day.medianTokens))}" y2="${pixels(heightOf(day.medianTokens))}"></line>`
           : '';
-      return { under: `${dayHit}${dayLabel}`, over: `${dots}${medianMark}` };
+      const sessionAreas = [...shownSessionById.values()]
+        .map((session) => {
+          const agentsOfTheSession = day.agents.filter((agent) => agent.session_id === session.sessionId);
+          if (agentsOfTheSession.length === 0) {
+            return '';
+          }
+          const top = heightOf(Math.max(...agentsOfTheSession.map((agent) => agent.tokens))) - SESSION_AREA_PADDING;
+          const bottom = heightOf(Math.min(...agentsOfTheSession.map((agent) => agent.tokens))) + SESSION_AREA_PADDING;
+          const areaTip = [
+            session.title,
+            `${formatWholeNumber(agentsOfTheSession.length)} of its agents started ${formatWeekdayAndDay(day.dayStart)}`,
+            `${formatWholeNumber(session.agents)} agents and ${formatCompactNumber(session.tokens)} tokens in all`,
+          ].join('\n');
+          return `<rect class="session-area session-slot-${session.slot}" x="${pixels(bandLeft)}" y="${pixels(top)}" width="${pixels(bandWidth)}" height="${pixels(bottom - top)}" data-tip="${escapeHtml(areaTip)}"></rect>`;
+        })
+        .join('');
+      return { under: `${dayHit}${dayLabel}${sessionAreas}`, over: `${dots}${medianMark}` };
     });
   const tableRows = days
     .map(
@@ -429,7 +529,7 @@ function tokensPerAgentChart(agents, chartWidth) {
       </tr>`,
     )
     .join('');
-  return `${agentJobLegend()}
+  return `${agentColourControls(view, colouredSessions)}
     <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens each agent spent, one dot per agent, by the day it started">
       ${axis}${dayMarks.map((marks) => marks.under).join('')}${dayMarks.map((marks) => marks.over).join('')}
     </svg>
@@ -1150,7 +1250,7 @@ function overviewPage(overview, view, chartWidth) {
     ${card(
       'Tokens per agent',
       'One dot per agent, on the day it started, at the tokens it spent from its first message to its last. The tick across each day marks its middle agent: half spent more, half less. The scale steps by ten times.',
-      tokensPerAgentChart(overview.agents, chartWidth),
+      tokensPerAgentChart(overview.agents, overview.sessions, view, chartWidth),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>
@@ -1307,6 +1407,32 @@ function onClick(event) {
     }
     sessionView.everyRowShownFor.add(showAll.dataset.showAll);
     drawSession();
+    return;
+  }
+  const colourBy = event.target.closest('[data-agent-colour-by]');
+  if (colourBy) {
+    overviewView.agentColourBy = colourBy.dataset.agentColourBy;
+    drawOverview();
+    return;
+  }
+  const showAgentSessions = event.target.closest('[data-show-agent-sessions]');
+  if (showAgentSessions) {
+    overviewView.hiddenAgentSessions =
+      showAgentSessions.dataset.showAgentSessions === 'none'
+        ? new Set(sessionsThatSpentTheMostThroughAgents(overviewView.overview.agents, overviewView.overview.sessions).map((session) => session.sessionId))
+        : new Set();
+    drawOverview();
+    return;
+  }
+  const sessionToggle = event.target.closest('[data-toggle-agent-session]');
+  if (sessionToggle) {
+    const sessionId = sessionToggle.dataset.toggleAgentSession;
+    if (overviewView.hiddenAgentSessions.has(sessionId)) {
+      overviewView.hiddenAgentSessions.delete(sessionId);
+    } else {
+      overviewView.hiddenAgentSessions.add(sessionId);
+    }
+    drawOverview();
     return;
   }
   const sessionLink = event.target.closest('[data-session]');
