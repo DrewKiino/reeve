@@ -8,6 +8,7 @@ const SESSIONS_SHOWN_BEFORE_SHOW_ALL = 100;
 const CARD_SIDE_PADDING = 24;
 const NARROWEST_CHART = 320;
 const COLUMN_MAX_WIDTH = 24;
+const SQUIRE_LAUNCHER = 'squire';
 const SURFACE_GAP = 2;
 const COLUMN_CORNER_RADIUS = 4;
 const AXIS_LABEL_MIN_SPACING = 64;
@@ -246,6 +247,101 @@ function seriesLegend() {
   </ul>`;
 }
 
+function agentsByLocalDay(agentsByHour) {
+  const dayByStart = new Map();
+  const emptyDay = (dayStart) => ({ dayStart, agentToolAgents: 0, agentToolTokens: 0, squireAgents: 0, squireTokens: 0 });
+  for (const hour of agentsByHour) {
+    const hourStart = new Date(hour.hours_since_1970 * MILLISECONDS_PER_HOUR);
+    const dayStart = new Date(hourStart.getFullYear(), hourStart.getMonth(), hourStart.getDate()).getTime();
+    const day = dayByStart.get(dayStart) ?? emptyDay(dayStart);
+    if (hour.launcher === SQUIRE_LAUNCHER) {
+      day.squireAgents += hour.agents;
+      day.squireTokens += hour.tokens;
+    } else {
+      day.agentToolAgents += hour.agents;
+      day.agentToolTokens += hour.tokens;
+    }
+    dayByStart.set(dayStart, day);
+  }
+  if (dayByStart.size === 0) {
+    return [];
+  }
+  const dayStarts = [...dayByStart.keys()];
+  const lastDayStart = Math.max(...dayStarts);
+  const days = [];
+  for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
+    days.push(dayByStart.get(cursor.getTime()) ?? emptyDay(cursor.getTime()));
+  }
+  return days.map((day) => ({
+    ...day,
+    agentToolTokensPerAgent: day.agentToolAgents > 0 ? day.agentToolTokens / day.agentToolAgents : 0,
+    squireTokensPerAgent: day.squireAgents > 0 ? day.squireTokens / day.squireAgents : 0,
+  }));
+}
+
+function tokensPerAgentChart(agentsByHour, chartWidth) {
+  const days = agentsByLocalDay(agentsByHour);
+  if (days.length === 0) {
+    return '<p class="page-note">No agents in the store for this yet.</p>';
+  }
+  const plot = plotArea(chartWidth);
+  const ticks = axisTicks(Math.max(...days.map((day) => Math.max(day.agentToolTokensPerAgent, day.squireTokensPerAgent))));
+  const largestTick = ticks[ticks.length - 1];
+  const bandWidth = plot.width / days.length;
+  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, (bandWidth - SURFACE_GAP) / 2 - SURFACE_GAP / 2));
+  const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(1, Math.floor(plot.width / AXIS_LABEL_MIN_SPACING))));
+  const describeSide = (name, agents, tokensPerAgent) =>
+    agents > 0 ? `${name} ${formatCompactNumber(tokensPerAgent)} tokens per agent, ${formatWholeNumber(agents)} agents` : `${name} no agents`;
+  const columns = days
+    .map((day, dayPosition) => {
+      const bandLeft = plot.left + dayPosition * bandWidth;
+      const pairLeft = bandLeft + (bandWidth - (columnWidth * 2 + SURFACE_GAP)) / 2;
+      const column = (seriesClass, tokensPerAgent, left) => {
+        const height = (tokensPerAgent / largestTick) * plot.height;
+        return height > 0
+          ? `<path class="column ${seriesClass}" d="${columnShape(left, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
+          : '';
+      };
+      const dayLabel =
+        dayPosition % labelEvery === 0
+          ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
+          : '';
+      const tip = [
+        formatDay(day.dayStart),
+        describeSide('Agent tool', day.agentToolAgents, day.agentToolTokensPerAgent),
+        describeSide('squire', day.squireAgents, day.squireTokensPerAgent),
+      ].join('\n');
+      return `${column('agent-tool', day.agentToolTokensPerAgent, pairLeft)}${column('squire', day.squireTokensPerAgent, pairLeft + columnWidth + SURFACE_GAP)}${dayLabel}
+        <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
+    })
+    .join('');
+  const sideCells = (agents, tokensPerAgent) =>
+    `<td class="number">${escapeHtml(formatWholeNumber(agents))}</td><td class="number">${escapeHtml(agents > 0 ? formatCompactNumber(tokensPerAgent) : '')}</td>`;
+  const tableRows = days
+    .map(
+      (day) => `<tr>
+        <td>${escapeHtml(formatDay(day.dayStart))}</td>
+        ${sideCells(day.agentToolAgents, day.agentToolTokensPerAgent)}
+        ${sideCells(day.squireAgents, day.squireTokensPerAgent)}
+      </tr>`,
+    )
+    .join('');
+  return `<ul class="legend">
+      <li><span class="swatch agent-tool"></span>Agent tool</li>
+      <li><span class="swatch squire"></span>squire</li>
+    </ul>
+    <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens per agent per day, agents launched with the Agent tool and through squire">
+      ${valueAxis(plot, ticks)}${columns}
+    </svg>
+    <details class="table-view">
+      <summary>Show as a table</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Day</th><th class="number">Agent tool agents</th><th class="number">Tokens per agent</th><th class="number">squire agents</th><th class="number">Tokens per agent</th></tr></thead>
+        <tbody>${tableRows}</tbody>
+      </table></div>
+    </details>`;
+}
+
 function tokensPerDayChart(hours, chartWidth) {
   const days = tokensByLocalDay(hours);
   if (days.length === 0) {
@@ -400,74 +496,6 @@ function launchedAgentsTable(launchedAgents) {
         <th class="number">Cost at list prices</th><th class="number">Largest context</th>
       </tr></thead>
       <tbody>${agentRows}</tbody>
-    </table></div>`;
-}
-
-function changeFromBefore(before, after) {
-  if (!before || !after) {
-    return '';
-  }
-  const share = Math.round((Math.abs(after - before) / before) * 100);
-  return after <= before ? `${share}% fewer` : `${share}% more`;
-}
-
-function rolesSquireReplacedTable(roleRows, squireKindsByRole) {
-  const sideOf = (rows) => {
-    const agents = rows.reduce((sum, row) => sum + row.agents, 0);
-    return {
-      agents,
-      requests: rows.reduce((sum, row) => sum + row.requests, 0),
-      tokens: rows.reduce((sum, row) => sum + row.tokens, 0),
-      startingContext: rows.reduce((sum, row) => sum + row.average_starting_context_tokens * row.agents, 0) / Math.max(1, agents),
-    };
-  };
-  const beforeAndAfter = (role) => ({
-    before: sideOf(roleRows.filter((row) => row.launcher !== 'squire' && (!role || row.role === role))),
-    after: sideOf(roleRows.filter((row) => row.launcher === 'squire' && (!role || row.role === role))),
-  });
-  const perAgent = (side) => side.tokensPerAgent ?? side.tokens / Math.max(1, side.agents);
-  const perRequest = (side) => side.tokens / Math.max(1, side.requests);
-  const shownOrDash = (side, value, format) => (side.agents > 0 ? format(value) : 'none yet');
-  const rowMarkup = (name, detail, { before, after }, isTotal) => `<tr${isTotal ? ' class="total-row"' : ''}>
-      <td><div class="row-name">${escapeHtml(name)}</div><div class="row-detail">${escapeHtml(detail)}</div></td>
-      <td class="number">${escapeHtml(formatWholeNumber(before.agents))} → ${escapeHtml(formatWholeNumber(after.agents))}</td>
-      <td class="number">${escapeHtml(formatCompactNumber(perAgent(before)))} → ${escapeHtml(shownOrDash(after, perAgent(after), formatCompactNumber))}</td>
-      <td class="number"><strong>${escapeHtml(changeFromBefore(perAgent(before), after.agents > 0 ? perAgent(after) : 0))}</strong></td>
-      <td class="number">${escapeHtml(formatCompactNumber(perRequest(before)))} → ${escapeHtml(shownOrDash(after, perRequest(after), formatCompactNumber))}</td>
-      <td class="number"><strong>${escapeHtml(changeFromBefore(perRequest(before), after.agents > 0 ? perRequest(after) : 0))}</strong></td>
-      <td class="number">${escapeHtml(formatCompactNumber(before.startingContext))} → ${escapeHtml(shownOrDash(after, after.startingContext, formatCompactNumber))}</td>
-    </tr>`;
-  const roleMarkup = squireKindsByRole
-    .map(({ role, squire_kinds: squireKinds }) => rowMarkup(role, `now ${squireKinds.join(', ')}`, beforeAndAfter(role), false))
-    .join('');
-  const allRoles = beforeAndAfter(null);
-  const comparedRoles = squireKindsByRole.map(({ role }) => beforeAndAfter(role)).filter(({ after }) => after.agents > 0);
-  const beforeAgentsCompared = comparedRoles.reduce((sum, { before }) => sum + before.agents, 0);
-  const beforeRequestsCompared = comparedRoles.reduce((sum, { before }) => sum + before.requests, 0);
-  const afterAtTheAgentToolsMix = {
-    agents: allRoles.after.agents,
-    requests: beforeRequestsCompared,
-    tokens: comparedRoles.reduce((sum, { before, after }) => sum + before.requests * perRequest(after), 0),
-    startingContext: comparedRoles.reduce((sum, { before, after }) => sum + before.agents * after.startingContext, 0) / Math.max(1, beforeAgentsCompared),
-  };
-  const tokensPerAgentAtTheAgentToolsMix =
-    comparedRoles.reduce((sum, { before, after }) => sum + before.agents * perAgent(after), 0) / Math.max(1, beforeAgentsCompared);
-  const totalRow = {
-    before: allRoles.before,
-    after: { ...afterAtTheAgentToolsMix, tokensPerAgent: tokensPerAgentAtTheAgentToolsMix },
-  };
-  const totalMarkup = rowMarkup(
-    `All ${formatWholeNumber(squireKindsByRole.length)} roles`,
-    "squire's cost in each role, weighed by how often the Agent tool filled it",
-    totalRow,
-    true,
-  );
-  return `<div class="table-scroll"><table>
-      <thead><tr>
-        <th>Role</th><th class="number">Agents</th><th class="number">Tokens per agent</th><th class="number"></th>
-        <th class="number">Tokens per request</th><th class="number"></th><th class="number">Starting context</th>
-      </tr></thead>
-      <tbody>${roleMarkup}${totalMarkup}</tbody>
     </table></div>`;
 }
 
@@ -997,7 +1025,7 @@ function sessionsTable(sessions, view) {
 }
 
 function overviewPage(overview, view, chartWidth) {
-  const { totals, sessions, hours } = overview;
+  const { totals, sessions } = overview;
   const allTokens = tokensThroughTheModel(totals);
   const headline = statTiles([
     { label: 'Sessions', value: formatWholeNumber(totals.sessions), note: `with ${formatWholeNumber(totals.subagents)} subagents` },
@@ -1014,11 +1042,10 @@ function overviewPage(overview, view, chartWidth) {
       <p class="page-detail">Every Claude Code transcript reeve has read on this machine.</p>
     </div>
     ${headline}
-    ${card('Tokens through the model, per day', 'Days are in your local time.', tokensPerDayChart(hours, chartWidth))}
     ${card(
-      'Tokens per agent, before and after squire',
-      "Each row is a role the Agent tool used to fill and the squire kinds that fill it now, before → after. The two sides did different work, so this is how each role spends in real use; the same jobs replayed both ways are in reeve's tests. Starting context is the size of an agent's first request.",
-      rolesSquireReplacedTable(overview.roles_squire_replaced, overview.squire_kinds_by_role),
+      'Tokens per agent, per day',
+      `Agents in the roles squire took over: ${overview.squire_kinds_by_role.map(({ role, squire_kinds: squireKinds }) => `${role}, now ${squireKinds.join(', ')}`).join('; ')}. An agent counts on the day it started, in your local time.`,
+      tokensPerAgentChart(overview.agents_by_hour, chartWidth),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>

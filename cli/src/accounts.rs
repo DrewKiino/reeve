@@ -136,61 +136,17 @@ impl Accounts {
              ORDER BY session.last_record_ms DESC",
             [],
         )?;
-        let hours = self.rows(&tokens_by_hour_query(""), [])?;
-        let roles_squire_replaced = self.rows(
+        let agents_by_hour = self.rows(
             &format!(
-                "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
-                    SELECT launch.launched_session_id AS run_id,
-                           (SELECT {role_replaced} FROM linked_launch AS first
-                            WHERE first.launched_session_id = launch.launched_session_id
-                            {FIRST_LAUNCH_OF_AN_AGENT}) AS role
-                    FROM linked_launch AS launch
-                    GROUP BY launch.launched_session_id
-                 ), run_request AS (
-                    SELECT '{LAUNCHED_BY_THE_AGENT_TOOL}' AS launcher,
-                           agent.agent_type AS role,
-                           agent.agent_id AS run_id,
-                           request.first_entry_ms,
-                           request.input_tokens + request.cache_write_tokens + request.cache_read_tokens AS context_tokens,
-                           request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens AS tokens
-                    FROM agent JOIN request ON request.agent_id = agent.agent_id
-                    WHERE agent.is_main_thread = 0 AND agent.agent_type IN ({roles})
-                    UNION ALL
-                    SELECT '{SQUIRE}',
-                           launched.role,
-                           launched.run_id,
-                           request.first_entry_ms,
-                           request.input_tokens + request.cache_write_tokens + request.cache_read_tokens,
-                           request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens
-                    FROM launched JOIN request ON request.session_id = launched.run_id
-                    WHERE launched.role IN ({roles})
-                 ), ranked AS (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY launcher, run_id ORDER BY first_entry_ms) AS position
-                    FROM run_request
-                 ), run AS (
-                    SELECT launcher, role, run_id,
-                           COUNT(*) AS requests,
-                           SUM(tokens) AS tokens,
-                           MAX(CASE WHEN position = 1 THEN context_tokens END) AS starting_context_tokens,
-                           MIN(first_entry_ms) AS started_ms
-                    FROM ranked GROUP BY launcher, run_id
-                 )
-                 SELECT role, launcher,
+                "{runs}
+                 SELECT launcher,
+                        started_ms / {MILLISECONDS_PER_HOUR} AS hours_since_1970,
                         COUNT(*) AS agents,
-                        SUM(requests) AS requests,
-                        SUM(tokens) AS tokens,
-                        AVG(starting_context_tokens) AS average_starting_context_tokens,
-                        MIN(started_ms) AS first_agent_ms,
-                        MAX(started_ms) AS last_agent_ms
+                        SUM(tokens) AS tokens
                  FROM run
-                 GROUP BY role, launcher",
-                SQUIRE = SQUIRE_LAUNCHER,
-                role_replaced = agent_tool_role_a_squire_kind_replaced("first.kind"),
-                roles = agent_tool_roles_squire_replaced()
-                    .iter()
-                    .map(|role| format!("'{role}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                 GROUP BY launcher, hours_since_1970
+                 ORDER BY hours_since_1970",
+                runs = runs_in_the_roles_squire_replaced()
             ),
             [],
         )?;
@@ -208,8 +164,7 @@ impl Accounts {
         Ok(json!({
             "totals": totals,
             "sessions": sessions,
-            "hours": hours,
-            "roles_squire_replaced": roles_squire_replaced,
+            "agents_by_hour": agents_by_hour,
             "squire_kinds_by_role": squire_kinds_by_role,
         }))
     }
@@ -704,6 +659,47 @@ fn squire_kind_as_named_today(kind_column: &str) -> String {
         .map(|(name_then, name_today)| format!(" WHEN '{name_then}' THEN '{name_today}'"))
         .collect();
     format!("CASE {kind_column}{renames} ELSE {kind_column} END")
+}
+
+fn runs_in_the_roles_squire_replaced() -> String {
+    format!(
+        "WITH {LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT}, launched AS (
+            SELECT launch.launched_session_id AS run_id,
+                   (SELECT {role_replaced} FROM linked_launch AS first
+                    WHERE first.launched_session_id = launch.launched_session_id
+                    {FIRST_LAUNCH_OF_AN_AGENT}) AS role
+            FROM linked_launch AS launch
+            GROUP BY launch.launched_session_id
+         ), run_request AS (
+            SELECT '{LAUNCHED_BY_THE_AGENT_TOOL}' AS launcher,
+                   agent.agent_type AS role,
+                   agent.agent_id AS run_id,
+                   request.first_entry_ms,
+                   request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens AS tokens
+            FROM agent JOIN request ON request.agent_id = agent.agent_id
+            WHERE agent.is_main_thread = 0 AND agent.agent_type IN ({roles})
+            UNION ALL
+            SELECT '{SQUIRE}',
+                   launched.role,
+                   launched.run_id,
+                   request.first_entry_ms,
+                   request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens
+            FROM launched JOIN request ON request.session_id = launched.run_id
+            WHERE launched.role IN ({roles})
+         ), run AS (
+            SELECT launcher, role, run_id,
+                   SUM(tokens) AS tokens,
+                   MIN(first_entry_ms) AS started_ms
+            FROM run_request GROUP BY launcher, run_id
+         )",
+        SQUIRE = SQUIRE_LAUNCHER,
+        role_replaced = agent_tool_role_a_squire_kind_replaced("first.kind"),
+        roles = agent_tool_roles_squire_replaced()
+            .iter()
+            .map(|role| format!("'{role}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn agent_tool_role_a_squire_kind_replaced(kind_column: &str) -> String {
