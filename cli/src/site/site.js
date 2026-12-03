@@ -8,7 +8,6 @@ const SESSIONS_SHOWN_BEFORE_SHOW_ALL = 100;
 const CARD_SIDE_PADDING = 24;
 const NARROWEST_CHART = 320;
 const COLUMN_MAX_WIDTH = 24;
-const SQUIRE_LAUNCHER = 'squire';
 const SURFACE_GAP = 2;
 const COLUMN_CORNER_RADIUS = 4;
 const AXIS_LABEL_MIN_SPACING = 64;
@@ -194,22 +193,16 @@ function valueAxis(plot, ticks) {
     .join('');
 }
 
-function tokensByLocalDay(hours) {
+function sumsByLocalDay(hourRows, summedFields) {
+  const emptyDay = (dayStart) => Object.fromEntries([['dayStart', dayStart], ...summedFields.map((field) => [field, 0])]);
   const dayByStart = new Map();
-  for (const hour of hours) {
+  for (const hour of hourRows) {
     const hourStart = new Date(hour.hours_since_1970 * MILLISECONDS_PER_HOUR);
     const dayStart = new Date(hourStart.getFullYear(), hourStart.getMonth(), hourStart.getDate()).getTime();
-    const day = dayByStart.get(dayStart) ?? {
-      dayStart,
-      main_thread_tokens: 0,
-      subagent_tokens: 0,
-      main_thread_requests: 0,
-      subagent_requests: 0,
-    };
-    day.main_thread_tokens += hour.main_thread_tokens;
-    day.subagent_tokens += hour.subagent_tokens;
-    day.main_thread_requests += hour.main_thread_requests;
-    day.subagent_requests += hour.subagent_requests;
+    const day = dayByStart.get(dayStart) ?? emptyDay(dayStart);
+    for (const field of summedFields) {
+      day[field] += hour[field];
+    }
     dayByStart.set(dayStart, day);
   }
   if (dayByStart.size === 0) {
@@ -219,18 +212,13 @@ function tokensByLocalDay(hours) {
   const lastDayStart = Math.max(...dayStarts);
   const days = [];
   for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
-    const dayStart = cursor.getTime();
-    days.push(
-      dayByStart.get(dayStart) ?? {
-        dayStart,
-        main_thread_tokens: 0,
-        subagent_tokens: 0,
-        main_thread_requests: 0,
-        subagent_requests: 0,
-      },
-    );
+    days.push(dayByStart.get(cursor.getTime()) ?? emptyDay(cursor.getTime()));
   }
   return days;
+}
+
+function tokensByLocalDay(hours) {
+  return sumsByLocalDay(hours, ['main_thread_tokens', 'subagent_tokens', 'main_thread_requests', 'subagent_requests']);
 }
 
 function columnShape(x, y, width, height, cornerRadius) {
@@ -247,96 +235,51 @@ function seriesLegend() {
   </ul>`;
 }
 
-function agentsByLocalDay(agentsByHour) {
-  const dayByStart = new Map();
-  const emptyDay = (dayStart) => ({ dayStart, agentToolAgents: 0, agentToolTokens: 0, squireAgents: 0, squireTokens: 0 });
-  for (const hour of agentsByHour) {
-    const hourStart = new Date(hour.hours_since_1970 * MILLISECONDS_PER_HOUR);
-    const dayStart = new Date(hourStart.getFullYear(), hourStart.getMonth(), hourStart.getDate()).getTime();
-    const day = dayByStart.get(dayStart) ?? emptyDay(dayStart);
-    if (hour.launcher === SQUIRE_LAUNCHER) {
-      day.squireAgents += hour.agents;
-      day.squireTokens += hour.tokens;
-    } else {
-      day.agentToolAgents += hour.agents;
-      day.agentToolTokens += hour.tokens;
-    }
-    dayByStart.set(dayStart, day);
-  }
-  if (dayByStart.size === 0) {
-    return [];
-  }
-  const dayStarts = [...dayByStart.keys()];
-  const lastDayStart = Math.max(...dayStarts);
-  const days = [];
-  for (let cursor = new Date(Math.min(...dayStarts)); cursor.getTime() <= lastDayStart; cursor.setDate(cursor.getDate() + 1)) {
-    days.push(dayByStart.get(cursor.getTime()) ?? emptyDay(cursor.getTime()));
-  }
-  return days.map((day) => ({
-    ...day,
-    agentToolTokensPerAgent: day.agentToolAgents > 0 ? day.agentToolTokens / day.agentToolAgents : 0,
-    squireTokensPerAgent: day.squireAgents > 0 ? day.squireTokens / day.squireAgents : 0,
-  }));
-}
-
-function tokensPerAgentChart(agentsByHour, chartWidth) {
-  const days = agentsByLocalDay(agentsByHour);
+function agentTokensPerDayChart(agentTokensByHour, chartWidth) {
+  const days = sumsByLocalDay(agentTokensByHour, ['tokens', 'requests']);
   if (days.length === 0) {
-    return '<p class="page-note">No agents in the store for this yet.</p>';
+    return '<p class="page-note">No agents in the store yet.</p>';
   }
   const plot = plotArea(chartWidth);
-  const ticks = axisTicks(Math.max(...days.map((day) => Math.max(day.agentToolTokensPerAgent, day.squireTokensPerAgent))));
+  const ticks = axisTicks(Math.max(...days.map((day) => day.tokens)));
   const largestTick = ticks[ticks.length - 1];
   const bandWidth = plot.width / days.length;
-  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, (bandWidth - SURFACE_GAP) / 2 - SURFACE_GAP / 2));
+  const columnWidth = Math.max(1, Math.min(COLUMN_MAX_WIDTH, bandWidth - SURFACE_GAP));
   const labelEvery = Math.max(1, Math.ceil(days.length / Math.max(1, Math.floor(plot.width / AXIS_LABEL_MIN_SPACING))));
-  const describeSide = (name, agents, tokensPerAgent) =>
-    agents > 0 ? `${name} ${formatCompactNumber(tokensPerAgent)} tokens per agent, ${formatWholeNumber(agents)} agents` : `${name} no agents`;
   const columns = days
     .map((day, dayPosition) => {
       const bandLeft = plot.left + dayPosition * bandWidth;
-      const pairLeft = bandLeft + (bandWidth - (columnWidth * 2 + SURFACE_GAP)) / 2;
-      const column = (seriesClass, tokensPerAgent, left) => {
-        const height = (tokensPerAgent / largestTick) * plot.height;
-        return height > 0
-          ? `<path class="column ${seriesClass}" d="${columnShape(left, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
+      const columnLeft = bandLeft + (bandWidth - columnWidth) / 2;
+      const height = (day.tokens / largestTick) * plot.height;
+      const column =
+        height > 0
+          ? `<path class="column subagents" d="${columnShape(columnLeft, plot.baseline - height, columnWidth, height, COLUMN_CORNER_RADIUS)}"></path>`
           : '';
-      };
       const dayLabel =
         dayPosition % labelEvery === 0
           ? `<text x="${pixels(bandLeft + bandWidth / 2)}" y="${plot.baseline + 17}" text-anchor="middle">${escapeHtml(formatDay(day.dayStart))}</text>`
           : '';
-      const tip = [
-        formatDay(day.dayStart),
-        describeSide('Agent tool', day.agentToolAgents, day.agentToolTokensPerAgent),
-        describeSide('squire', day.squireAgents, day.squireTokensPerAgent),
-      ].join('\n');
-      return `${column('agent-tool', day.agentToolTokensPerAgent, pairLeft)}${column('squire', day.squireTokensPerAgent, pairLeft + columnWidth + SURFACE_GAP)}${dayLabel}
+      const tip = [formatDay(day.dayStart), `${formatCompactNumber(day.tokens)} tokens in ${formatWholeNumber(day.requests)} requests`].join('\n');
+      return `${column}${dayLabel}
         <rect class="hit" x="${pixels(bandLeft)}" y="${plot.top}" width="${pixels(bandWidth)}" height="${plot.height}" data-tip="${escapeHtml(tip)}"></rect>`;
     })
     .join('');
-  const sideCells = (agents, tokensPerAgent) =>
-    `<td class="number">${escapeHtml(formatWholeNumber(agents))}</td><td class="number">${escapeHtml(agents > 0 ? formatCompactNumber(tokensPerAgent) : '')}</td>`;
   const tableRows = days
     .map(
       (day) => `<tr>
         <td>${escapeHtml(formatDay(day.dayStart))}</td>
-        ${sideCells(day.agentToolAgents, day.agentToolTokensPerAgent)}
-        ${sideCells(day.squireAgents, day.squireTokensPerAgent)}
+        <td class="number">${escapeHtml(formatCompactNumber(day.tokens))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(day.requests))}</td>
       </tr>`,
     )
     .join('');
-  return `<ul class="legend">
-      <li><span class="swatch agent-tool"></span>Agent tool</li>
-      <li><span class="swatch squire"></span>squire</li>
-    </ul>
-    <svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens per agent per day, agents launched with the Agent tool and through squire">
+  return `<svg class="chart" width="${chartWidth}" height="${CHART_HEIGHT}" viewBox="0 0 ${chartWidth} ${CHART_HEIGHT}" role="img" aria-label="Tokens spent by all agents per day">
       ${valueAxis(plot, ticks)}${columns}
     </svg>
     <details class="table-view">
       <summary>Show as a table</summary>
       <div class="table-scroll"><table>
-        <thead><tr><th>Day</th><th class="number">Agent tool agents</th><th class="number">Tokens per agent</th><th class="number">squire agents</th><th class="number">Tokens per agent</th></tr></thead>
+        <thead><tr><th>Day</th><th class="number">Tokens</th><th class="number">Requests</th></tr></thead>
         <tbody>${tableRows}</tbody>
       </table></div>
     </details>`;
@@ -932,7 +875,7 @@ function sessionPage(account, view, chartWidth) {
       <p class="page-detail">${escapeHtml(projectName(session))}, ${escapeHtml(formatMoment(session.first_record_ms))} to ${escapeHtml(formatMoment(session.last_record_ms))}</p>
       ${
         launchedBy
-          ? `<p class="page-detail">Launched through ${escapeHtml(launchedBy.launcher)}${launchedBy.kind ? ` as ${escapeHtml(launchedBy.kind)}` : ''} by <a class="inline-link" href="#/session/${escapeHtml(launchedBy.launching_session_id)}">${escapeHtml(launchedBy.launching_session_title || 'Untitled session')}</a></p>`
+          ? `<p class="page-detail">Launched${launchedBy.kind ? ` as ${escapeHtml(launchedBy.kind)}` : ''} by <a class="inline-link" href="#/session/${escapeHtml(launchedBy.launching_session_id)}">${escapeHtml(launchedBy.launching_session_title || 'Untitled session')}</a></p>`
           : ''
       }
     </div>
@@ -950,7 +893,7 @@ function sessionPage(account, view, chartWidth) {
     ${
       launchedAgents.length > 0
         ? card(
-            'Agents it launched through squire',
+            'Agents it launched as sessions of their own',
             `Each of these ${formatWholeNumber(launchedAgents.length)} agents ran as a session of its own, so its tokens are not in this session's figures. Open one to see its own accounts.`,
             launchedAgentsTable(launchedAgents),
           )
@@ -1043,9 +986,9 @@ function overviewPage(overview, view, chartWidth) {
     </div>
     ${headline}
     ${card(
-      'Tokens per agent, per day',
-      `Agents in the roles squire took over: ${overview.squire_kinds_by_role.map(({ role, squire_kinds: squireKinds }) => `${role}, now ${squireKinds.join(', ')}`).join('; ')}. An agent counts on the day it started, in your local time.`,
-      tokensPerAgentChart(overview.agents_by_hour, chartWidth),
+      'Tokens spent by agents, per day',
+      'Every agent: subagents inside a session, and sessions another session launched. The sessions you talked to are not in it. Days are in your local time.',
+      agentTokensPerDayChart(overview.agent_tokens_by_hour, chartWidth),
     )}
     <section class="card">
       <h2 class="card-title">Sessions</h2>

@@ -227,14 +227,6 @@ h1 {
   border-radius: 3px;
 }
 
-.swatch.agent-tool {
-  background: var(--series-main-thread);
-}
-
-.swatch.squire {
-  background: var(--series-subagents);
-}
-
 .swatch.main-thread,
 .meter-fill.main-thread,
 .split-part.main-thread {
@@ -290,14 +282,6 @@ h1 {
 }
 
 .chart .column.subagents {
-  fill: var(--series-subagents);
-}
-
-.chart .column.agent-tool {
-  fill: var(--series-main-thread);
-}
-
-.chart .column.squire {
   fill: var(--series-subagents);
 }
 
