@@ -172,6 +172,11 @@ fn run_parse(
     let store_path = store_path_or_default(store_path)?;
     let transcript_paths = transcript_paths_or_default(requested_paths)?;
     if rebuild {
+        if Store::holds_charkol_split_records(&store_path)? {
+            return Err(
+                "the store holds Charkol split records that cannot be read again".to_owned(),
+            );
+        }
         Store::delete(&store_path)?;
     }
     let store = open_store(&store_path)?;

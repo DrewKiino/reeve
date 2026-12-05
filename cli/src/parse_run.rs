@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::attribution::attribute_agent;
-use crate::default_places::squire_runs_folder;
+use crate::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
+use crate::default_places::{charkol_dev_event_logs_folder, squire_runs_folder};
 use crate::parse::{parse_transcript_file, RecordHandling};
 use crate::rereading::measure_rereading;
 use crate::squire_runs::link_launches_through_squire_runs;
@@ -27,6 +28,7 @@ pub struct ParseRun {
     pub tool_results_without_a_call: u64,
     pub sidechain_entries_in_a_main_thread_file: u64,
     pub records_not_recognised_by_type: BTreeMap<String, u64>,
+    pub charkol_run_files: CharkolRunFilesRead,
     pub elapsed_seconds: f64,
 }
 
@@ -92,6 +94,15 @@ pub fn read_new_transcript_lines(
     }) {
         eprintln!("reeve: {failure}");
     }
+    match charkol_dev_event_logs_folder()
+        .and_then(|event_logs_folder| read_charkol_run_files(store, &event_logs_folder))
+    {
+        Ok(charkol_run_files) => run.charkol_run_files = charkol_run_files,
+        Err(failure) => {
+            run.files_that_failed += 1;
+            eprintln!("reeve: {failure}");
+        }
+    }
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }
@@ -110,11 +121,18 @@ impl ParseRun {
 
     pub fn describe(&self, store: &Store, store_path: &Path) -> Result<String, String> {
         let mut description = self.headline();
-        let _ = writeln!(description, "\nstore {}", store_path.display());
+        let _ = writeln!(
+            description,
+            "\nread {} new lines from {} Charkol run files, adding {} task rows",
+            with_thousands_separators(self.charkol_run_files.lines_added),
+            with_thousands_separators(self.charkol_run_files.run_files_with_new_lines),
+            with_thousands_separators(self.charkol_run_files.task_rows_added)
+        );
+        let _ = writeln!(description, "store {}", store_path.display());
         for (table_name, row_count) in store.table_row_counts()? {
             let _ = writeln!(
                 description,
-                "  {table_name:<16} {:>12}",
+                "  {table_name:<20} {:>12}",
                 with_thousands_separators(row_count)
             );
         }
@@ -141,6 +159,10 @@ impl ParseRun {
                 "subagent entries inside a main thread file",
                 self.sidechain_entries_in_a_main_thread_file,
             ),
+            (
+                "Charkol task lines that could not be read",
+                self.charkol_run_files.task_lines_that_could_not_be_read,
+            ),
         ];
         for (oddity, count) in oddities {
             if count > 0 {
@@ -150,6 +172,14 @@ impl ParseRun {
                     oddity,
                     with_thousands_separators(count)
                 );
+            }
+        }
+        if !self.charkol_run_files.run_files_gone_since_the_last_parse.is_empty() {
+            description.push_str(
+                "Charkol run files removed since the last parse, so any lines written to them after it are lost:\n",
+            );
+            for run in &self.charkol_run_files.run_files_gone_since_the_last_parse {
+                let _ = writeln!(description, "  {run}");
             }
         }
         if self.records_not_recognised_by_type.is_empty() {

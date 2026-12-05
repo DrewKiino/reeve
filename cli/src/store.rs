@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 const STORE_SCHEMA_VERSION: i64 = 5;
 
@@ -35,6 +35,60 @@ CREATE TABLE IF NOT EXISTS squire_run (
     kind TEXT,
     description TEXT
 );
+CREATE TABLE IF NOT EXISTS charkol_run_file (
+    run TEXT PRIMARY KEY,
+    bytes_read INTEGER NOT NULL DEFAULT 0,
+    lines_read INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS charkol_task_turn (
+    run TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    agent TEXT,
+    provider TEXT,
+    side TEXT,
+    claude_session TEXT,
+    sent_ms INTEGER,
+    ended_ms INTEGER,
+    reached INTEGER NOT NULL,
+    compactions INTEGER,
+    PRIMARY KEY (run, line_number)
+);
+CREATE INDEX IF NOT EXISTS charkol_task_turn_by_task ON charkol_task_turn (task_id);
+CREATE INDEX IF NOT EXISTS charkol_task_turn_by_session ON charkol_task_turn (claude_session, sent_ms);
+CREATE TABLE IF NOT EXISTS charkol_task_finish (
+    run TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    agent TEXT,
+    agent_id TEXT,
+    status TEXT NOT NULL,
+    failed_because TEXT,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run, line_number)
+);
+CREATE INDEX IF NOT EXISTS charkol_task_finish_by_task ON charkol_task_finish (task_id, at_ms);
+CREATE TABLE IF NOT EXISTS charkol_task_change (
+    run TEXT NOT NULL,
+    line_number INTEGER NOT NULL,
+    task_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (run, line_number)
+);
+CREATE INDEX IF NOT EXISTS charkol_task_change_by_task ON charkol_task_change (task_id, at_ms);
+CREATE INDEX IF NOT EXISTS tool_call_by_message ON tool_call (message_id);
+CREATE VIEW IF NOT EXISTS charkol_task_request AS
+SELECT charkol_task_turn.run, charkol_task_turn.line_number, charkol_task_turn.task_id,
+       charkol_task_turn.side, charkol_task_turn.sent_ms, charkol_task_turn.reached, request.*
+FROM charkol_task_turn
+JOIN request ON request.session_id = charkol_task_turn.claude_session
+ AND request.first_entry_ms BETWEEN charkol_task_turn.sent_ms AND charkol_task_turn.ended_ms;
+CREATE VIEW IF NOT EXISTS charkol_task_tool_call AS
+SELECT charkol_task_request.run, charkol_task_request.line_number, charkol_task_request.task_id,
+       charkol_task_request.side, charkol_task_request.sent_ms, charkol_task_request.reached, tool_call.*
+FROM charkol_task_request
+JOIN tool_call ON tool_call.message_id = charkol_task_request.message_id;
 ";
 
 const STORE_SCHEMA: &str = "
@@ -244,7 +298,7 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 15] = [
+const COUNTED_TABLES: [&str; 19] = [
     "transcript_file",
     "session",
     "agent",
@@ -260,6 +314,10 @@ const COUNTED_TABLES: [&str; 15] = [
     "result_reread",
     "agent_launch",
     "squire_run",
+    "charkol_run_file",
+    "charkol_task_turn",
+    "charkol_task_finish",
+    "charkol_task_change",
 ];
 
 pub struct Store {
@@ -373,6 +431,43 @@ pub struct SquireRunRow<'row> {
     pub session_id: &'row str,
     pub kind: Option<&'row str>,
     pub description: Option<&'row str>,
+}
+
+pub struct CharkolRunFileProgress {
+    pub bytes_read: u64,
+    pub lines_read: u64,
+}
+
+pub struct CharkolLineKey<'row> {
+    pub run: &'row str,
+    pub line_number: u64,
+}
+
+pub struct CharkolTaskTurnRow<'row> {
+    pub task_id: i64,
+    pub agent: Option<&'row str>,
+    pub provider: Option<&'row str>,
+    pub side: Option<&'row str>,
+    pub claude_session: Option<&'row str>,
+    pub sent_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub reached: bool,
+    pub compactions: Option<i64>,
+}
+
+pub struct CharkolTaskFinishRow<'row> {
+    pub task_id: i64,
+    pub agent: Option<&'row str>,
+    pub agent_id: Option<&'row str>,
+    pub status: &'row str,
+    pub failed_because: Option<&'row str>,
+    pub at_ms: i64,
+}
+
+pub struct CharkolTaskChangeRow<'row> {
+    pub task_id: i64,
+    pub kind: &'row str,
+    pub at_ms: i64,
 }
 
 pub struct UnlinkedLaunch {
@@ -952,6 +1047,170 @@ impl Store {
             })
             .or_say("recording a squire run")?;
         Ok(())
+    }
+
+    pub fn charkol_run_file_progress(&self, run: &str) -> Result<CharkolRunFileProgress, String> {
+        self.connection
+            .prepare_cached("SELECT bytes_read, lines_read FROM charkol_run_file WHERE run = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![run], |row| {
+                        let bytes_read: i64 = row.get(0)?;
+                        let lines_read: i64 = row.get(1)?;
+                        Ok(CharkolRunFileProgress {
+                            bytes_read: bytes_read.unsigned_abs(),
+                            lines_read: lines_read.unsigned_abs(),
+                        })
+                    })
+                    .optional()
+            })
+            .map(|progress| {
+                progress.unwrap_or(CharkolRunFileProgress {
+                    bytes_read: 0,
+                    lines_read: 0,
+                })
+            })
+            .or_say("reading how far a Charkol run file was read")
+    }
+
+    pub fn advance_charkol_run_file(
+        &self,
+        run: &str,
+        progress: &CharkolRunFileProgress,
+    ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_run_file (run, bytes_read, lines_read) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(run) DO UPDATE SET bytes_read = excluded.bytes_read, lines_read = excluded.lines_read",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    run,
+                    sqlite_integer(progress.bytes_read),
+                    sqlite_integer(progress.lines_read)
+                ])
+            })
+            .or_say("recording how far a Charkol run file was read")?;
+        Ok(())
+    }
+
+    pub fn charkol_runs_read(&self) -> Result<Vec<String>, String> {
+        self.connection
+            .prepare_cached("SELECT run FROM charkol_run_file ORDER BY run")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .or_say("listing the Charkol run files it read")
+    }
+
+    pub fn forget_charkol_run_file(&self, run: &str) -> Result<(), String> {
+        self.connection
+            .prepare_cached("DELETE FROM charkol_run_file WHERE run = ?1")
+            .and_then(|mut statement| statement.execute(params![run]))
+            .or_say("forgetting a Charkol run file that is gone")?;
+        Ok(())
+    }
+
+    pub fn insert_charkol_task_turn(
+        &self,
+        key: &CharkolLineKey,
+        turn: &CharkolTaskTurnRow,
+    ) -> Result<u64, String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_task_turn (run, line_number, task_id, agent, provider, side,
+                 claude_session, sent_ms, ended_ms, reached, compactions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(run, line_number) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    key.run,
+                    sqlite_integer(key.line_number),
+                    turn.task_id,
+                    turn.agent,
+                    turn.provider,
+                    turn.side,
+                    turn.claude_session,
+                    turn.sent_ms,
+                    turn.ended_ms,
+                    turn.reached,
+                    turn.compactions
+                ])
+            })
+            .map(|rows_added| rows_added as u64)
+            .or_say("recording a Charkol task turn")
+    }
+
+    pub fn insert_charkol_task_finish(
+        &self,
+        key: &CharkolLineKey,
+        finish: &CharkolTaskFinishRow,
+    ) -> Result<u64, String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_task_finish (run, line_number, task_id, agent, agent_id, status,
+                 failed_because, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(run, line_number) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    key.run,
+                    sqlite_integer(key.line_number),
+                    finish.task_id,
+                    finish.agent,
+                    finish.agent_id,
+                    finish.status,
+                    finish.failed_because,
+                    finish.at_ms
+                ])
+            })
+            .map(|rows_added| rows_added as u64)
+            .or_say("recording how a Charkol task finished")
+    }
+
+    pub fn insert_charkol_task_change(
+        &self,
+        key: &CharkolLineKey,
+        change: &CharkolTaskChangeRow,
+    ) -> Result<u64, String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_task_change (run, line_number, task_id, kind, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(run, line_number) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    key.run,
+                    sqlite_integer(key.line_number),
+                    change.task_id,
+                    change.kind,
+                    change.at_ms
+                ])
+            })
+            .map(|rows_added| rows_added as u64)
+            .or_say("recording a Charkol task revert or reapply")
+    }
+
+    pub fn holds_charkol_split_records(store_path: &Path) -> Result<bool, String> {
+        if !store_path.exists() {
+            return Ok(false);
+        }
+        let connection = Connection::open_with_flags(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|error| format!("{} cannot be opened: {error}", store_path.display()))?;
+        let has_the_table: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'charkol_task_turn')",
+                [],
+                |row| row.get(0),
+            )
+            .or_say("looking for its Charkol split records")?;
+        if !has_the_table {
+            return Ok(false);
+        }
+        connection
+            .query_row("SELECT EXISTS (SELECT 1 FROM charkol_task_turn)", [], |row| row.get(0))
+            .or_say("counting its Charkol split records")
     }
 
     pub fn first_launches_without_their_agent(&self) -> Result<Vec<UnlinkedLaunch>, String> {

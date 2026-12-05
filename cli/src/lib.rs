@@ -7,6 +7,7 @@ pub mod board_findings;
 mod board_known;
 pub mod board_server;
 pub mod board_tools;
+mod charkol_tasks;
 pub mod chart_picture;
 pub mod default_places;
 mod list_prices;
