@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::attribution::attribute_agent;
-use crate::default_places::squire_runs_folder;
+use crate::charkol_tasks::read_charkol_task_records;
+use crate::default_places::{charkol_task_record_files, squire_runs_folder};
 use crate::parse::{parse_transcript_file, RecordHandling};
 use crate::rereading::measure_rereading;
 use crate::squire_runs::link_launches_through_squire_runs;
@@ -26,6 +27,7 @@ pub struct ParseRun {
     pub requests_held_by_another_file: u64,
     pub tool_results_without_a_call: u64,
     pub sidechain_entries_in_a_main_thread_file: u64,
+    pub charkol_task_lines_that_could_not_be_read: u64,
     pub records_not_recognised_by_type: BTreeMap<String, u64>,
     pub elapsed_seconds: f64,
 }
@@ -92,6 +94,14 @@ pub fn read_new_transcript_lines(
     }) {
         eprintln!("reeve: {failure}");
     }
+    match charkol_task_record_files()
+        .and_then(|task_record_files| read_charkol_task_records(store, &task_record_files))
+    {
+        Ok(lines_that_could_not_be_read) => {
+            run.charkol_task_lines_that_could_not_be_read = lines_that_could_not_be_read;
+        }
+        Err(failure) => eprintln!("reeve: {failure}"),
+    }
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }
@@ -114,7 +124,7 @@ impl ParseRun {
         for (table_name, row_count) in store.table_row_counts()? {
             let _ = writeln!(
                 description,
-                "  {table_name:<16} {:>12}",
+                "  {table_name:<20} {:>12}",
                 with_thousands_separators(row_count)
             );
         }
@@ -140,6 +150,10 @@ impl ParseRun {
             (
                 "subagent entries inside a main thread file",
                 self.sidechain_entries_in_a_main_thread_file,
+            ),
+            (
+                "lines in Charkol's task records that could not be read",
+                self.charkol_task_lines_that_could_not_be_read,
             ),
         ];
         for (oddity, count) in oddities {

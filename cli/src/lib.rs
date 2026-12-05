@@ -8,6 +8,7 @@ mod board_known;
 pub mod board_server;
 pub mod board_tools;
 pub mod chart_picture;
+mod charkol_tasks;
 pub mod default_places;
 mod list_prices;
 mod parse;

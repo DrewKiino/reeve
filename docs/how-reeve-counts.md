@@ -42,10 +42,28 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `attribution_check` | agent, with its token totals beside what was charged to pieces |
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
+| `charkol_task_turn` | turn of a Charkol task, with its half of the split, its Claude session, when it was sent and ended, and how it ended |
+| `charkol_task_revert` | time a Charkol task was reverted |
 
 The store holds sizes, names and times, not the text of a message or a tool result. Each row keeps the byte offset of its line in the transcript, so the text can be read from there.
 
 Times are milliseconds since 1970 in UTC.
+
+## Charkol's tasks
+
+Charkol appends a line to `agent-tasks.jsonl` in each of its app data folders, every `~/Library/Application Support/com.coconutestates.Charkol*`, for each turn of a task and for each revert. Every parse reads those files again in full and keeps each turn once, by its app folder, task and the time it was sent, and each revert once, by its app folder, task and time. A line still being written, with no line end yet, waits for the next parse. A line that cannot be read is skipped and counted in the parse report.
+
+`split` is the half of the split the turn ran in, `on` or `off`, and empty when the turn ran outside it.
+
+A turn's requests are the requests of its Claude session that started between the time the turn was sent and the time it ended, subagents' requests included. The view `charkol_task_request` holds each of them beside its turn's app folder, task, `sent_ms` and split, and the view `charkol_task_tool_call` holds the tool calls those requests made. The tokens of one task:
+
+```sql
+SELECT split, COUNT(*) AS requests,
+       SUM(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) AS tokens
+FROM charkol_task_request
+WHERE app_folder = 'com.coconutestates.Charkol.dev' AND task_id = 42
+GROUP BY split;
+```
 
 ## What a parse reports
 

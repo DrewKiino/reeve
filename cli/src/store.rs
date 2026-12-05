@@ -24,6 +24,38 @@ CREATE TABLE IF NOT EXISTS squire_run (
     kind TEXT,
     description TEXT
 );
+CREATE TABLE IF NOT EXISTS charkol_task_turn (
+    app_folder TEXT NOT NULL,
+    task_id INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    session_id TEXT,
+    split TEXT,
+    sent_ms INTEGER NOT NULL,
+    ended_ms INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    compactions INTEGER NOT NULL,
+    PRIMARY KEY (app_folder, task_id, sent_ms)
+);
+CREATE INDEX IF NOT EXISTS charkol_task_turn_by_session ON charkol_task_turn (session_id, sent_ms);
+CREATE TABLE IF NOT EXISTS charkol_task_revert (
+    app_folder TEXT NOT NULL,
+    task_id INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (app_folder, task_id, at_ms)
+);
+CREATE INDEX IF NOT EXISTS tool_call_by_message ON tool_call (message_id);
+CREATE VIEW IF NOT EXISTS charkol_task_request AS
+SELECT charkol_task_turn.app_folder, charkol_task_turn.task_id, charkol_task_turn.sent_ms,
+       charkol_task_turn.split, request.*
+FROM charkol_task_turn
+JOIN request ON request.session_id = charkol_task_turn.session_id
+ AND request.first_entry_ms BETWEEN charkol_task_turn.sent_ms AND charkol_task_turn.ended_ms;
+CREATE VIEW IF NOT EXISTS charkol_task_tool_call AS
+SELECT charkol_task_request.app_folder, charkol_task_request.task_id, charkol_task_request.sent_ms,
+       charkol_task_request.split, tool_call.*
+FROM charkol_task_request
+JOIN tool_call ON tool_call.message_id = charkol_task_request.message_id;
 ";
 
 const STORE_SCHEMA: &str = "
@@ -230,7 +262,7 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 15] = [
+const COUNTED_TABLES: [&str; 17] = [
     "transcript_file",
     "session",
     "agent",
@@ -246,6 +278,8 @@ const COUNTED_TABLES: [&str; 15] = [
     "result_reread",
     "agent_launch",
     "squire_run",
+    "charkol_task_turn",
+    "charkol_task_revert",
 ];
 
 pub struct Store {
@@ -356,6 +390,25 @@ pub struct SquireRunRow<'row> {
     pub session_id: &'row str,
     pub kind: Option<&'row str>,
     pub description: Option<&'row str>,
+}
+
+pub struct CharkolTaskTurnRow<'row> {
+    pub app_folder: &'row str,
+    pub task_id: i64,
+    pub agent_id: &'row str,
+    pub provider: &'row str,
+    pub session_id: Option<&'row str>,
+    pub split: Option<&'row str>,
+    pub sent_ms: i64,
+    pub ended_ms: i64,
+    pub outcome: &'row str,
+    pub compactions: i64,
+}
+
+pub struct CharkolTaskRevertRow<'row> {
+    pub app_folder: &'row str,
+    pub task_id: i64,
+    pub at_ms: i64,
 }
 
 pub struct UnlinkedLaunch {
@@ -921,6 +974,45 @@ impl Store {
                 ])
             })
             .or_say("recording a squire run")?;
+        Ok(())
+    }
+
+    pub fn insert_charkol_task_turn(&self, turn: &CharkolTaskTurnRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_task_turn (app_folder, task_id, agent_id, provider, session_id, split,
+                 sent_ms, ended_ms, outcome, compactions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(app_folder, task_id, sent_ms) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    turn.app_folder,
+                    turn.task_id,
+                    turn.agent_id,
+                    turn.provider,
+                    turn.session_id,
+                    turn.split,
+                    turn.sent_ms,
+                    turn.ended_ms,
+                    turn.outcome,
+                    turn.compactions
+                ])
+            })
+            .or_say("recording a Charkol task turn")?;
+        Ok(())
+    }
+
+    pub fn insert_charkol_task_revert(&self, revert: &CharkolTaskRevertRow) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT INTO charkol_task_revert (app_folder, task_id, at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(app_folder, task_id, at_ms) DO NOTHING",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![revert.app_folder, revert.task_id, revert.at_ms])
+            })
+            .or_say("recording a Charkol task revert")?;
         Ok(())
     }
 
