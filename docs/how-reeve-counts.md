@@ -49,6 +49,36 @@ Times are milliseconds since 1970 in UTC.
 
 A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized. A store that gained these columns in place leaves them empty on the tool calls it held before, meaning not measured, and fills them for every tool call read after. A session's table of tools shows each tool's results as text bytes, with how many pictures they held and their tokens beside it, and shows the whole size in bytes instead when any of that tool's results in the session was not measured.
 
+## Charkol's tasks
+
+Charkol Dev records its agents' tasks in its event log, in the run files under `~/Library/Application Support/com.coconutestates.Charkol.dev/event-logs`. It writes them when it is opened with `open -a "Charkol Dev" --env CHARKOL_EVENT_LOG=agent_tasks`, or with `CHARKOL_EVENT_LOG=1`, which writes every line. Each parse reads the four task lines from every run file in that folder: `agent_task_turn`, `agent_task_finished`, `agent_task_reverted` and `agent_task_reapplied`.
+
+A run file is read from where the last parse of it stopped, kept in `charkol_run_file` as the bytes and lines read. Only lines that end in a line end are read; a line still being written waits for the next parse. Each row is kept once, by its run and its line number in that run, so reading a line again adds nothing. A task line that cannot be read is skipped and counted in the parse report. Times come only from the line's own `sent_ms`, `ended_ms` and `at_ms` fields.
+
+Charkol keeps its newest 30 runs and deletes older ones, lab runs included. Lines written to a run after the last parse and before it was deleted are lost, so parse at least once a day while the split is measured. The parse report names each run file that is gone since the last parse.
+
+| Table | One row for each |
+|---|---|
+| `charkol_task_turn` | turn of a task: its agent, provider, side of the split (`on`, `off`, or empty outside it), Claude session, when it was sent and ended, whether the order reached the agent, and the compactions its warm process had seen |
+| `charkol_task_finish` | time a task finished, with the kind of agent that took it (`army`, `built_in`, `outside`, or `none` when no agent took it), its status and why it failed |
+| `charkol_task_change` | revert or reapply of a task's work |
+
+A turn's requests are the requests of its Claude session whose first entry falls between the time the turn was sent and the time it ended, subagents' requests included. The view `charkol_task_request` holds each of them beside its turn, and the view `charkol_task_tool_call` holds the tool calls those requests made. The tokens of each side:
+
+```sql
+SELECT side, COUNT(DISTINCT task_id) AS tasks,
+       SUM(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) AS tokens
+FROM charkol_task_request
+WHERE reached = 1
+GROUP BY side;
+```
+
+Compactions are counted from the transcripts, in `compaction`, not from Charkol's lines. A task's tokens leave out the requests that write compaction summaries.
+
+The site's table groups tasks by the side their turns ran on. A task whose turns ran on both sides gets its own row, a task no side applies to is grouped as outside when an outside agent finished it and as no side otherwise. Done, failed and cancelled come from a task's last finish line, and reverted counts tasks whose last change was a revert. A turn whose order never reached its agent counts toward outcomes but adds no tokens.
+
+`reeve parse --rebuild` refuses while the store holds Charkol turns, since the run files they came from may be gone.
+
 ## What a parse reports
 
 After the row counts, a parse lists anything it could not account for: lines it could not read, record types it does not recognise, tool results with no tool call, and requests that appear in more than one transcript file.
