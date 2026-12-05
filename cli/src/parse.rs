@@ -13,6 +13,7 @@ use crate::store::{
     TranscriptFileProgress,
 };
 use crate::timestamp::unix_milliseconds_from_iso_timestamp;
+use crate::tool_result_pictures::{measure_tool_result, ToolResultMeasure};
 use crate::transcript_files::TranscriptFile;
 use crate::transcript_records::{
     AgentLaunchInput, ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord,
@@ -557,10 +558,16 @@ impl FileReading<'_> {
                 let Some(tool_call_id) = block.tool_use_id.as_deref() else {
                     return Ok(false);
                 };
+                let result_measure = block
+                    .content
+                    .map_or(ToolResultMeasure::EMPTY, measure_tool_result);
                 let was_the_first_result = self.store.record_first_tool_result(&ToolResultRow {
                     tool_call_id,
                     returned_ms: record_ms,
                     result_json_bytes: block.content.map_or(0, |result| result.get().len()),
+                    result_text_bytes: result_measure.text_bytes,
+                    result_image_count: result_measure.image_count,
+                    result_image_tokens: result_measure.image_tokens,
                     is_error: block.is_error.unwrap_or(false),
                     result_byte_offset: line_byte_offset,
                 })?;

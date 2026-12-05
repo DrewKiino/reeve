@@ -3,7 +3,18 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 4;
+const STORE_SCHEMA_VERSION: i64 = 5;
+
+const SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES: i64 = 4;
+
+const TOOL_RESULT_MEASURES_ADDED_IN_PLACE: &str = "
+BEGIN IMMEDIATE;
+ALTER TABLE tool_call ADD COLUMN result_text_bytes INTEGER;
+ALTER TABLE tool_call ADD COLUMN result_image_count INTEGER;
+ALTER TABLE tool_call ADD COLUMN result_image_tokens INTEGER;
+PRAGMA user_version = 5;
+COMMIT;
+";
 
 const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
 CREATE TABLE IF NOT EXISTS agent_launch (
@@ -100,6 +111,9 @@ CREATE TABLE tool_call (
     returned_ms INTEGER,
     input_json_bytes INTEGER NOT NULL,
     result_json_bytes INTEGER,
+    result_text_bytes INTEGER,
+    result_image_count INTEGER,
+    result_image_tokens INTEGER,
     is_error INTEGER,
     transcript_file_id INTEGER NOT NULL,
     call_byte_offset INTEGER NOT NULL,
@@ -337,6 +351,9 @@ pub struct ToolResultRow<'row> {
     pub tool_call_id: &'row str,
     pub returned_ms: i64,
     pub result_json_bytes: usize,
+    pub result_text_bytes: usize,
+    pub result_image_count: usize,
+    pub result_image_tokens: Option<i64>,
     pub is_error: bool,
     pub result_byte_offset: u64,
 }
@@ -445,7 +462,16 @@ impl Store {
             })?;
         }
         let connection = Self::connect(store_path)?;
-        let schema_version = Self::schema_version(&connection)?;
+        let mut schema_version = Self::schema_version(&connection)?;
+        if schema_version == SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES {
+            if let Err(failure) = connection.execute_batch(TOOL_RESULT_MEASURES_ADDED_IN_PLACE) {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(format!(
+                    "the store failed while adding the tool result measures to its tool calls: {failure}"
+                ));
+            }
+            schema_version = Self::schema_version(&connection)?;
+        }
         if schema_version == STORE_SCHEMA_VERSION {
             connection
                 .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)
@@ -837,7 +863,8 @@ impl Store {
         let rows_changed = self
             .connection
             .prepare_cached(
-                "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5
+                "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5,
+                 result_text_bytes = ?6, result_image_count = ?7, result_image_tokens = ?8
                  WHERE tool_call_id = ?1 AND returned_ms IS NULL",
             )
             .and_then(|mut statement| {
@@ -846,7 +873,10 @@ impl Store {
                     tool_result.returned_ms,
                     sqlite_integer(tool_result.result_json_bytes),
                     tool_result.is_error,
-                    sqlite_integer(tool_result.result_byte_offset)
+                    sqlite_integer(tool_result.result_byte_offset),
+                    sqlite_integer(tool_result.result_text_bytes),
+                    sqlite_integer(tool_result.result_image_count),
+                    tool_result.result_image_tokens
                 ])
             })
             .or_say("recording a tool result")?;

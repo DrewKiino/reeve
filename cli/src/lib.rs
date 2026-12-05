@@ -18,6 +18,7 @@ mod shell_command;
 mod squire_runs;
 pub mod store;
 mod timestamp;
+mod tool_result_pictures;
 mod transcript_files;
 mod transcript_records;
 mod transcript_text;
