@@ -6,7 +6,7 @@ Every request sends the whole context again, so a piece of content costs tokens 
 
 A piece is a tool result, a tool call the model wrote, model thinking, a model reply, a message to the agent, something the harness attached, a compaction summary, or what a context starts with before any of those.
 
-The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their estimated tokens, and pieces recorded before a context's first request are sized from the same estimate, so those two splits are estimates. A piece's estimated tokens are its pictures' tokens, counted from their pixels as below, plus its text bytes times the tokens per text byte the agent measured: over every round where something other than the model entered, the growth left once the pictures' tokens are taken out, over the text bytes that entered. A tool result read before reeve measured pictures has no picture measures, and its whole size in bytes, pictures included as base64 text, counts as text.
+The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their size in bytes, and pieces recorded before a context's first request are sized from the tokens per byte the agent measured elsewhere, so those two splits are estimates.
 
 Bash is broken down by the programs its calls ran. Reeve reads each Bash command and names the program that starts each pipeline, with its subcommand for programs such as git and cargo, so `cd repo && git log | head` is `git log`. It follows a variable or shell function the same command defined, and leaves out words that run no program, such as `cd` and `export`. A call that ran several programs is split among them in proportion to what each returns when it runs alone in that session, so those figures are estimates.
 
@@ -22,7 +22,7 @@ Reeve also records the files each call read or changed: the path given to Read, 
 
 ## What the store holds
 
-The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time. Rebuilding it reads only the transcripts still on disk, though, and the harness deletes old ones, so a store kept over time holds sessions a rebuild cannot bring back. A store one layout behind gains the new columns in place; a store older than that is emptied and read again.
+The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
 
 | Table | One row for each |
 |---|---|
@@ -30,7 +30,7 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `agent` | main thread or subagent, with the tool call that started a subagent |
 | `request_attempt` | request sent to the model |
 | `request` | request the model answered, with its token counts |
-| `tool_call` | tool call, with when it was called, when its result came back, how big its result was, and the request that first read the result |
+| `tool_call` | tool call, with when it was called, when its result came back, and the request that first read the result |
 | `bash_program` | program a Bash call ran, with its subcommand |
 | `file_touch` | file a tool call read or changed |
 | `result_reread` | tool result, with how much of its text had been seen before and where |
@@ -42,30 +42,10 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `attribution_check` | agent, with its token totals beside what was charged to pieces |
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
-| `charkol_task_turn` | turn of a Charkol task, with its half of the split, its Claude session, when it was sent and ended, and how it ended |
-| `charkol_task_revert` | time a Charkol task was reverted |
 
 The store holds sizes, names and times, not the text of a message or a tool result. Each row keeps the byte offset of its line in the transcript, so the text can be read from there.
 
 Times are milliseconds since 1970 in UTC.
-
-A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized. A store that gained these columns in place leaves them empty on the tool calls it held before, meaning not measured, and fills them for every tool call read after. A session's table of tools shows each tool's results as text bytes, with how many pictures they held and their tokens beside it, and shows the whole size in bytes instead when any of that tool's results in the session was not measured.
-
-## Charkol's tasks
-
-Charkol appends a line to `agent-tasks.jsonl` in each of its app data folders, every `~/Library/Application Support/com.coconutestates.Charkol*`, for each turn of a task and for each revert. Every parse reads those files again in full and keeps each turn once, by its app folder, task and the time it was sent, and each revert once, by its app folder, task and time. A line still being written, with no line end yet, waits for the next parse. A line that cannot be read is skipped and counted in the parse report.
-
-`split` is the half of the split the turn ran in, `on` or `off`, and empty when the turn ran outside it.
-
-A turn's requests are the requests of its Claude session that started between the time the turn was sent and the time it ended, subagents' requests included. The view `charkol_task_request` holds each of them beside its turn's app folder, task, `sent_ms` and split, and the view `charkol_task_tool_call` holds the tool calls those requests made. The tokens of one task:
-
-```sql
-SELECT split, COUNT(*) AS requests,
-       SUM(input_tokens + cache_write_tokens + cache_read_tokens + output_tokens) AS tokens
-FROM charkol_task_request
-WHERE app_folder = 'com.coconutestates.Charkol.dev' AND task_id = 42
-GROUP BY split;
-```
 
 ## What a parse reports
 

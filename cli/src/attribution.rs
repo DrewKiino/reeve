@@ -40,7 +40,6 @@ impl PieceKind {
     }
 }
 
-#[derive(Clone)]
 struct RequestFacts {
     message_id: String,
     model: String,
@@ -60,17 +59,14 @@ impl RequestFacts {
     }
 }
 
-#[derive(Clone)]
 struct ToolCallFacts {
     tool_call_id: String,
     tool_name: String,
     input_json_bytes: f64,
-    result_text_bytes: f64,
-    result_image_tokens: f64,
+    result_json_bytes: f64,
     result_read_by_request: Option<usize>,
 }
 
-#[derive(Clone)]
 enum Event {
     Request(usize),
     ToolResult(usize),
@@ -110,28 +106,25 @@ impl PromptSpend {
     }
 }
 
-#[derive(Clone)]
 struct Piece {
     kind: PieceKind,
     detail: Option<String>,
     tool_call: Option<usize>,
     entered_with_request: Option<usize>,
     context_number: u32,
-    text_bytes: f64,
-    image_tokens: f64,
+    json_bytes: f64,
     entered_tokens: f64,
     output_tokens: f64,
     requests_carried: u32,
     spend_by_model: Vec<(usize, PromptSpend)>,
 }
 
-#[derive(Clone)]
 struct LivePiece {
     piece: usize,
     tokens: f64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct AgentAttribution {
     requests: Vec<RequestFacts>,
     tool_calls: Vec<ToolCallFacts>,
@@ -146,21 +139,14 @@ struct AgentAttribution {
     shrinks_without_a_compaction: u32,
     growths_with_nothing_recorded: u32,
     recorded_members_of_each_start: Vec<(usize, usize)>,
-    measured_text_tokens_from_outside_the_model: f64,
-    measured_text_bytes_from_outside_the_model: f64,
-    text_tokens_per_byte: f64,
+    measured_tokens_from_outside_the_model: f64,
+    measured_json_bytes_from_outside_the_model: f64,
 }
 
 pub fn attribute_agent(store: &Store, session_id: &str, agent_id: &str) -> Result<(), String> {
     let connection = store.connection();
     let mut attribution = AgentAttribution::default();
     let events = attribution.load(connection, agent_id)?;
-    let mut measuring_text_tokens_per_byte = attribution.clone();
-    for event in events.iter().cloned() {
-        measuring_text_tokens_per_byte.take(event);
-    }
-    attribution.text_tokens_per_byte =
-        measuring_text_tokens_per_byte.measured_text_tokens_per_byte();
     for event in events {
         attribution.take(event);
     }
@@ -207,9 +193,7 @@ impl AgentAttribution {
         }
         let mut statement = connection
             .prepare_cached(
-                "SELECT tool_call_id, message_id, tool_name, input_json_bytes,
-                        CASE WHEN result_image_tokens IS NULL THEN COALESCE(result_json_bytes, 0) ELSE result_text_bytes END,
-                        COALESCE(result_image_tokens, 0), result_byte_offset
+                "SELECT tool_call_id, message_id, tool_name, input_json_bytes, COALESCE(result_json_bytes, 0), result_byte_offset
                  FROM tool_call WHERE agent_id = ?1 ORDER BY call_byte_offset",
             )
             .map_err(describe_failure)?;
@@ -218,13 +202,12 @@ impl AgentAttribution {
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             let message_id: String = row.get(1).map_err(describe_failure)?;
-            let result_byte_offset: Option<i64> = row.get(6).map_err(describe_failure)?;
+            let result_byte_offset: Option<i64> = row.get(5).map_err(describe_failure)?;
             self.tool_calls.push(ToolCallFacts {
                 tool_call_id: row.get(0).map_err(describe_failure)?,
                 tool_name: row.get(2).map_err(describe_failure)?,
                 input_json_bytes: row.get(3).map_err(describe_failure)?,
-                result_text_bytes: row.get(4).map_err(describe_failure)?,
-                result_image_tokens: row.get(5).map_err(describe_failure)?,
+                result_json_bytes: row.get(4).map_err(describe_failure)?,
                 result_read_by_request: None,
             });
             let tool_call = self.tool_calls.len() - 1;
@@ -295,13 +278,8 @@ impl AgentAttribution {
         match event {
             Event::Request(request) => self.take_request(request),
             Event::ToolResult(tool_call) => {
-                let result = &self.tool_calls[tool_call];
-                let (text_bytes, image_tokens) =
-                    (result.result_text_bytes, result.result_image_tokens);
-                let piece =
-                    self.add_piece(PieceKind::ToolResult, None, Some(tool_call), text_bytes);
-                self.pieces[piece].image_tokens = image_tokens;
-                self.waiting_to_enter.push(piece);
+                let json_bytes = self.tool_calls[tool_call].result_json_bytes;
+                self.add_waiting_piece(PieceKind::ToolResult, None, Some(tool_call), json_bytes);
             }
             Event::Prompt {
                 content_json_bytes,
@@ -337,7 +315,7 @@ impl AgentAttribution {
         kind: PieceKind,
         detail: Option<String>,
         tool_call: Option<usize>,
-        text_bytes: f64,
+        json_bytes: f64,
     ) -> usize {
         self.pieces.push(Piece {
             kind,
@@ -345,8 +323,7 @@ impl AgentAttribution {
             tool_call,
             entered_with_request: None,
             context_number: self.context_number,
-            text_bytes,
-            image_tokens: 0.0,
+            json_bytes,
             entered_tokens: 0.0,
             output_tokens: 0.0,
             requests_carried: 0,
@@ -360,23 +337,10 @@ impl AgentAttribution {
         kind: PieceKind,
         detail: Option<String>,
         tool_call: Option<usize>,
-        text_bytes: f64,
+        json_bytes: f64,
     ) {
-        let piece = self.add_piece(kind, detail, tool_call, text_bytes);
+        let piece = self.add_piece(kind, detail, tool_call, json_bytes);
         self.waiting_to_enter.push(piece);
-    }
-
-    fn estimated_tokens(&self, piece: usize) -> f64 {
-        self.pieces[piece].image_tokens + self.pieces[piece].text_bytes * self.text_tokens_per_byte
-    }
-
-    fn measured_text_tokens_per_byte(&self) -> f64 {
-        if self.measured_text_bytes_from_outside_the_model > 0.0 {
-            self.measured_text_tokens_from_outside_the_model
-                / self.measured_text_bytes_from_outside_the_model
-        } else {
-            0.0
-        }
     }
 
     fn take_request(&mut self, request: usize) {
@@ -454,40 +418,27 @@ impl AgentAttribution {
             1.0
         };
         let tokens_from_outside_the_model = (growth_tokens - written_by_the_model_tokens).max(0.0);
-        let from_outside_the_model: Vec<usize> = waiting_to_enter
+        let json_bytes_from_outside_the_model: f64 = waiting_to_enter
             .iter()
-            .copied()
-            .filter(|&piece| !self.pieces[piece].kind.is_written_by_the_model())
-            .collect();
-        let text_bytes_from_outside_the_model: f64 = from_outside_the_model
-            .iter()
-            .map(|&piece| self.pieces[piece].text_bytes)
+            .filter(|&&piece| !self.pieces[piece].kind.is_written_by_the_model())
+            .map(|&piece| self.pieces[piece].json_bytes)
             .sum();
-        let image_tokens_from_outside_the_model: f64 = from_outside_the_model
-            .iter()
-            .map(|&piece| self.pieces[piece].image_tokens)
-            .sum();
-        if text_bytes_from_outside_the_model > 0.0 {
-            self.measured_text_tokens_from_outside_the_model +=
-                (tokens_from_outside_the_model - image_tokens_from_outside_the_model).max(0.0);
-            self.measured_text_bytes_from_outside_the_model += text_bytes_from_outside_the_model;
+        if json_bytes_from_outside_the_model > 0.0 {
+            self.measured_tokens_from_outside_the_model += tokens_from_outside_the_model;
+            self.measured_json_bytes_from_outside_the_model += json_bytes_from_outside_the_model;
         }
-        let estimated_tokens_from_outside_the_model: f64 = from_outside_the_model
-            .iter()
-            .map(|&piece| self.estimated_tokens(piece))
-            .sum();
         for &piece in &waiting_to_enter {
             let tokens = if self.pieces[piece].kind.is_written_by_the_model() {
                 self.pieces[piece].output_tokens * share_of_model_writing_that_fits
-            } else if estimated_tokens_from_outside_the_model > 0.0 {
-                tokens_from_outside_the_model * self.estimated_tokens(piece)
-                    / estimated_tokens_from_outside_the_model
+            } else if json_bytes_from_outside_the_model > 0.0 {
+                tokens_from_outside_the_model * self.pieces[piece].json_bytes
+                    / json_bytes_from_outside_the_model
             } else {
                 0.0
             };
             self.enter(piece, request, tokens);
         }
-        if estimated_tokens_from_outside_the_model <= 0.0 && tokens_from_outside_the_model > 0.0 {
+        if json_bytes_from_outside_the_model <= 0.0 && tokens_from_outside_the_model > 0.0 {
             self.growths_with_nothing_recorded += 1;
             let not_recorded = self.add_piece(PieceKind::NotRecorded, None, None, 0.0);
             self.enter(not_recorded, request, tokens_from_outside_the_model);
@@ -622,10 +573,15 @@ impl AgentAttribution {
     }
 
     fn split_each_start_among_its_recorded_members(&mut self) {
+        if self.measured_json_bytes_from_outside_the_model <= 0.0 {
+            return;
+        }
+        let measured_tokens_per_json_byte = self.measured_tokens_from_outside_the_model
+            / self.measured_json_bytes_from_outside_the_model;
         let mut estimated_member_tokens_of_start: HashMap<usize, f64> = HashMap::new();
         for &(start, member) in &self.recorded_members_of_each_start {
             *estimated_member_tokens_of_start.entry(start).or_default() +=
-                self.estimated_tokens(member);
+                self.pieces[member].json_bytes * measured_tokens_per_json_byte;
         }
         let mut share_left_to_the_start: HashMap<usize, f64> = HashMap::new();
         for &(start, member) in &self.recorded_members_of_each_start {
@@ -635,7 +591,8 @@ impl AgentAttribution {
                 continue;
             }
             let share_that_fits = (start_tokens / estimated_member_tokens).min(1.0);
-            let member_tokens = self.estimated_tokens(member) * share_that_fits;
+            let member_tokens =
+                self.pieces[member].json_bytes * measured_tokens_per_json_byte * share_that_fits;
             let member_share = member_tokens / start_tokens;
             let member_spend: Vec<(usize, PromptSpend)> = self.pieces[start]
                 .spend_by_model

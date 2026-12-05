@@ -3,18 +3,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 5;
-
-const SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES: i64 = 4;
-
-const TOOL_RESULT_MEASURES_ADDED_IN_PLACE: &str = "
-BEGIN IMMEDIATE;
-ALTER TABLE tool_call ADD COLUMN result_text_bytes INTEGER;
-ALTER TABLE tool_call ADD COLUMN result_image_count INTEGER;
-ALTER TABLE tool_call ADD COLUMN result_image_tokens INTEGER;
-PRAGMA user_version = 5;
-COMMIT;
-";
+const STORE_SCHEMA_VERSION: i64 = 4;
 
 const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
 CREATE TABLE IF NOT EXISTS agent_launch (
@@ -35,38 +24,6 @@ CREATE TABLE IF NOT EXISTS squire_run (
     kind TEXT,
     description TEXT
 );
-CREATE TABLE IF NOT EXISTS charkol_task_turn (
-    app_folder TEXT NOT NULL,
-    task_id INTEGER NOT NULL,
-    agent_id TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    session_id TEXT,
-    split TEXT,
-    sent_ms INTEGER NOT NULL,
-    ended_ms INTEGER NOT NULL,
-    outcome TEXT NOT NULL,
-    compactions INTEGER NOT NULL,
-    PRIMARY KEY (app_folder, task_id, sent_ms)
-);
-CREATE INDEX IF NOT EXISTS charkol_task_turn_by_session ON charkol_task_turn (session_id, sent_ms);
-CREATE TABLE IF NOT EXISTS charkol_task_revert (
-    app_folder TEXT NOT NULL,
-    task_id INTEGER NOT NULL,
-    at_ms INTEGER NOT NULL,
-    PRIMARY KEY (app_folder, task_id, at_ms)
-);
-CREATE INDEX IF NOT EXISTS tool_call_by_message ON tool_call (message_id);
-CREATE VIEW IF NOT EXISTS charkol_task_request AS
-SELECT charkol_task_turn.app_folder, charkol_task_turn.task_id, charkol_task_turn.sent_ms,
-       charkol_task_turn.split, request.*
-FROM charkol_task_turn
-JOIN request ON request.session_id = charkol_task_turn.session_id
- AND request.first_entry_ms BETWEEN charkol_task_turn.sent_ms AND charkol_task_turn.ended_ms;
-CREATE VIEW IF NOT EXISTS charkol_task_tool_call AS
-SELECT charkol_task_request.app_folder, charkol_task_request.task_id, charkol_task_request.sent_ms,
-       charkol_task_request.split, tool_call.*
-FROM charkol_task_request
-JOIN tool_call ON tool_call.message_id = charkol_task_request.message_id;
 ";
 
 const STORE_SCHEMA: &str = "
@@ -143,9 +100,6 @@ CREATE TABLE tool_call (
     returned_ms INTEGER,
     input_json_bytes INTEGER NOT NULL,
     result_json_bytes INTEGER,
-    result_text_bytes INTEGER,
-    result_image_count INTEGER,
-    result_image_tokens INTEGER,
     is_error INTEGER,
     transcript_file_id INTEGER NOT NULL,
     call_byte_offset INTEGER NOT NULL,
@@ -276,7 +230,7 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 17] = [
+const COUNTED_TABLES: [&str; 15] = [
     "transcript_file",
     "session",
     "agent",
@@ -292,8 +246,6 @@ const COUNTED_TABLES: [&str; 17] = [
     "result_reread",
     "agent_launch",
     "squire_run",
-    "charkol_task_turn",
-    "charkol_task_revert",
 ];
 
 pub struct Store {
@@ -385,9 +337,6 @@ pub struct ToolResultRow<'row> {
     pub tool_call_id: &'row str,
     pub returned_ms: i64,
     pub result_json_bytes: usize,
-    pub result_text_bytes: usize,
-    pub result_image_count: usize,
-    pub result_image_tokens: Option<i64>,
     pub is_error: bool,
     pub result_byte_offset: u64,
 }
@@ -407,25 +356,6 @@ pub struct SquireRunRow<'row> {
     pub session_id: &'row str,
     pub kind: Option<&'row str>,
     pub description: Option<&'row str>,
-}
-
-pub struct CharkolTaskTurnRow<'row> {
-    pub app_folder: &'row str,
-    pub task_id: i64,
-    pub agent_id: &'row str,
-    pub provider: &'row str,
-    pub session_id: Option<&'row str>,
-    pub split: Option<&'row str>,
-    pub sent_ms: i64,
-    pub ended_ms: i64,
-    pub outcome: &'row str,
-    pub compactions: i64,
-}
-
-pub struct CharkolTaskRevertRow<'row> {
-    pub app_folder: &'row str,
-    pub task_id: i64,
-    pub at_ms: i64,
 }
 
 pub struct UnlinkedLaunch {
@@ -515,16 +445,7 @@ impl Store {
             })?;
         }
         let connection = Self::connect(store_path)?;
-        let mut schema_version = Self::schema_version(&connection)?;
-        if schema_version == SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES {
-            if let Err(failure) = connection.execute_batch(TOOL_RESULT_MEASURES_ADDED_IN_PLACE) {
-                let _ = connection.execute_batch("ROLLBACK");
-                return Err(format!(
-                    "the store failed while adding the tool result measures to its tool calls: {failure}"
-                ));
-            }
-            schema_version = Self::schema_version(&connection)?;
-        }
+        let schema_version = Self::schema_version(&connection)?;
         if schema_version == STORE_SCHEMA_VERSION {
             connection
                 .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)
@@ -916,8 +837,7 @@ impl Store {
         let rows_changed = self
             .connection
             .prepare_cached(
-                "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5,
-                 result_text_bytes = ?6, result_image_count = ?7, result_image_tokens = ?8
+                "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5
                  WHERE tool_call_id = ?1 AND returned_ms IS NULL",
             )
             .and_then(|mut statement| {
@@ -926,10 +846,7 @@ impl Store {
                     tool_result.returned_ms,
                     sqlite_integer(tool_result.result_json_bytes),
                     tool_result.is_error,
-                    sqlite_integer(tool_result.result_byte_offset),
-                    sqlite_integer(tool_result.result_text_bytes),
-                    sqlite_integer(tool_result.result_image_count),
-                    tool_result.result_image_tokens
+                    sqlite_integer(tool_result.result_byte_offset)
                 ])
             })
             .or_say("recording a tool result")?;
@@ -1004,45 +921,6 @@ impl Store {
                 ])
             })
             .or_say("recording a squire run")?;
-        Ok(())
-    }
-
-    pub fn insert_charkol_task_turn(&self, turn: &CharkolTaskTurnRow) -> Result<(), String> {
-        self.connection
-            .prepare_cached(
-                "INSERT INTO charkol_task_turn (app_folder, task_id, agent_id, provider, session_id, split,
-                 sent_ms, ended_ms, outcome, compactions)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(app_folder, task_id, sent_ms) DO NOTHING",
-            )
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    turn.app_folder,
-                    turn.task_id,
-                    turn.agent_id,
-                    turn.provider,
-                    turn.session_id,
-                    turn.split,
-                    turn.sent_ms,
-                    turn.ended_ms,
-                    turn.outcome,
-                    turn.compactions
-                ])
-            })
-            .or_say("recording a Charkol task turn")?;
-        Ok(())
-    }
-
-    pub fn insert_charkol_task_revert(&self, revert: &CharkolTaskRevertRow) -> Result<(), String> {
-        self.connection
-            .prepare_cached(
-                "INSERT INTO charkol_task_revert (app_folder, task_id, at_ms) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(app_folder, task_id, at_ms) DO NOTHING",
-            )
-            .and_then(|mut statement| {
-                statement.execute(params![revert.app_folder, revert.task_id, revert.at_ms])
-            })
-            .or_say("recording a Charkol task revert")?;
         Ok(())
     }
 

@@ -346,10 +346,6 @@ impl Accounts {
                     COALESCE(SUM(tool_call.returned_ms - tool_call.called_ms), 0) AS waited_ms,
                     COALESCE(SUM(tool_call.input_json_bytes), 0) AS input_json_bytes,
                     COALESCE(SUM(tool_call.result_json_bytes), 0) AS result_json_bytes,
-                    COUNT(tool_call.result_text_bytes) AS measured_results,
-                    COALESCE(SUM(tool_call.result_text_bytes), 0) AS result_text_bytes,
-                    COALESCE(SUM(tool_call.result_image_count), 0) AS result_images,
-                    COALESCE(SUM(tool_call.result_image_tokens), 0) AS result_image_tokens,
                     COALESCE(SUM(tool_call.is_error), 0) AS errors,
                     SUM(tool_call.returned_ms IS NULL) AS calls_without_a_result
                  FROM tool_call JOIN agent USING (agent_id)
