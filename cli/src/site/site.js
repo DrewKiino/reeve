@@ -521,6 +521,18 @@ function toolName(tool) {
   return { name, detail: details.join(', ') };
 }
 
+function resultSize(tool, answeredCalls) {
+  if (tool.measured_results < answeredCalls) {
+    return escapeHtml(formatBytes(tool.result_json_bytes));
+  }
+  const textSize = escapeHtml(formatBytes(tool.result_text_bytes));
+  if (tool.result_images === 0) {
+    return textSize;
+  }
+  const pictures = `${formatWholeNumber(tool.result_images)} ${tool.result_images === 1 ? 'picture' : 'pictures'}, ${formatWholeNumber(tool.result_image_tokens)} tokens`;
+  return `${textSize}<div class="row-detail">${escapeHtml(pictures)}</div>`;
+}
+
 function toolsTable(tools, showsEveryTool) {
   if (tools.length === 0) {
     return '<p class="page-note">No tool calls in this session.</p>';
@@ -537,7 +549,7 @@ function toolsTable(tools, showsEveryTool) {
         <td class="number">${escapeHtml(formatWholeNumber(tool.calls))}</td>
         <td class="number">${escapeHtml(formatDuration(tool.waited_ms))}</td>
         <td class="number">${escapeHtml(answeredCalls > 0 ? formatDuration(tool.waited_ms / answeredCalls) : 'no result')}</td>
-        <td class="number">${escapeHtml(formatBytes(tool.result_json_bytes))}</td>
+        <td class="number">${resultSize(tool, answeredCalls)}</td>
         <td class="number">${escapeHtml(formatWholeNumber(tool.errors))}</td>
       </tr>`;
     })
