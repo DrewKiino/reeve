@@ -567,6 +567,12 @@ impl Store {
             }
             schema_version = Self::schema_version(&connection)?;
         }
+        if schema_version > STORE_SCHEMA_VERSION {
+            return Err(format!(
+                "{} holds store layout {schema_version}, newer than this reeve's {STORE_SCHEMA_VERSION}, so it is left as it is; open it with a newer reeve or name another store",
+                store_path.display()
+            ));
+        }
         if schema_version == STORE_SCHEMA_VERSION {
             connection
                 .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)

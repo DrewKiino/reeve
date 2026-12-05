@@ -10,14 +10,13 @@ use reeve::board_findings::{fill_board_from_final_reports, Board};
 use reeve::board_server::serve_board_tools;
 use reeve::board_tools::BoardTools;
 use reeve::chart_picture::save_tokens_per_agent_picture;
-use reeve::default_places::{
-    store_path_when_none_is_named, transcripts_folder_when_none_is_named,
-};
+use reeve::default_places::{path_under_home, transcripts_folder_when_none_is_named};
 use reeve::parse_run::read_new_transcript_lines;
 use reeve::serve::Site;
 use reeve::store::Store;
 
 const DEFAULT_SITE_PORT: u16 = 7333;
+const STORE_FILE_OF_THE_REEVE_CLI_UNDER_HOME: &str = ".reeve/reeve.sqlite";
 
 #[derive(Parser)]
 #[command(
@@ -276,7 +275,7 @@ fn open_store(store_path: &std::path::Path) -> Result<Store, String> {
 fn store_path_or_default(store_path: Option<PathBuf>) -> Result<PathBuf, String> {
     match store_path {
         Some(store_path) => Ok(store_path),
-        None => store_path_when_none_is_named(),
+        None => path_under_home(STORE_FILE_OF_THE_REEVE_CLI_UNDER_HOME),
     }
 }
 
