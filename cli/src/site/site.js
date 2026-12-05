@@ -993,6 +993,62 @@ function sessionsTable(sessions, view) {
     ${matchingRows.length > shownRows.length ? showAllButton('sessions', matchingRows.length, 'sessions') : ''}`;
 }
 
+const CHARKOL_SIDES = new Map([
+  ['on', { name: 'On', detail: 'briefings only when changed, and the batch-calls line' }],
+  ['off', { name: 'Off', detail: 'every briefing, no batch-calls line' }],
+  ['both', { name: 'Both sides', detail: 'tasks whose turns ran in warm processes on different sides' }],
+  ['outside', { name: 'Outside agents', detail: 'not in the comparison' }],
+  ['none', { name: 'No side', detail: 'other providers, the built-in agent, or no agent took the task' }],
+]);
+
+function shareOrNotMeasured(part, whole) {
+  return whole > 0 ? formatShare(part, whole) : 'not measured';
+}
+
+function charkolTasksBySideTable(sides) {
+  const sideRows = sides
+    .map((side) => {
+      const named = CHARKOL_SIDES.get(side.side) ?? { name: side.side, detail: '' };
+      const tokensPerTask = side.tasks_with_requests > 0 ? formatCompactNumber(side.tokens / side.tasks_with_requests) : 'not measured';
+      return `<tr>
+        <td><div class="row-name">${escapeHtml(named.name)}</div><div class="row-detail">${escapeHtml(named.detail)}</div></td>
+        <td class="number">${escapeHtml(formatWholeNumber(side.tasks))}</td>
+        <td class="number">${escapeHtml(tokensPerTask)}</td>
+        <td class="number">${escapeHtml(shareOrNotMeasured(side.start_task_bytes_still_in_context, side.start_task_text_bytes))}</td>
+        <td class="number">${escapeHtml(shareOrNotMeasured(side.one_call_requests, side.requests_with_tool_calls))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(side.done))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(side.failed))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(side.cancelled))}</td>
+        <td class="number">${escapeHtml(formatWholeNumber(side.reverted))}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="table-scroll"><table>
+      <thead><tr>
+        <th>Side</th><th class="number">Tasks</th><th class="number">Tokens per task</th>
+        <th class="number">start_task already in context</th><th class="number">Requests with one tool call</th>
+        <th class="number">Done</th><th class="number">Failed</th><th class="number">Cancelled</th><th class="number">Reverted</th>
+      </tr></thead>
+      <tbody>${sideRows}</tbody>
+    </table></div>`;
+}
+
+function charkolSplitCard(sides, daysCovered) {
+  if (sides.length === 0) {
+    return card(
+      'Charkol agents by side of the split',
+      'No Charkol task lines read yet. Open Charkol Dev with CHARKOL_EVENT_LOG=agent_tasks to record them.',
+      '',
+    );
+  }
+  const covered = `From ${formatDay(daysCovered.first_ms)} to ${formatDay(daysCovered.last_ms)}.`;
+  return card(
+    'Charkol agents by side of the split',
+    `${covered} Tokens per task leave out requests that write compaction summaries, and turns that never reached their agent count toward outcomes only. Reverted counts tasks whose last change was a revert.`,
+    charkolTasksBySideTable(sides),
+  );
+}
+
 function overviewPage(overview, view, chartWidth) {
   const { totals, sessions } = overview;
   const allTokens = tokensThroughTheModel(totals);
@@ -1016,6 +1072,7 @@ function overviewPage(overview, view, chartWidth) {
       '',
       `<div id="tokens-per-agent">${view.tokensPerAgent ? tokensPerAgentBody(view.tokensPerAgent) : ''}</div>`,
     )}
+    ${charkolSplitCard(overview.charkol_tasks_by_side, overview.charkol_days_covered)}
     <section class="card">
       <h2 class="card-title">Sessions</h2>
       <p class="card-detail">Open a session to see who spent it, how its context grew, and which tools it called.</p>

@@ -68,6 +68,87 @@ const FILE_WITH_ITS_READS: &str = "file_read AS (
     GROUP BY read.path
 )";
 
+const NEWEST_FIRST_IN_A_TASK: &str =
+    "ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at_ms DESC, run DESC, line_number DESC)";
+const START_TASK_CALL: &str = "tool_call.tool_name LIKE '%\\_\\_start\\_task' ESCAPE '\\'";
+const ORDER_OF_THE_SIDES: &str =
+    "CASE side WHEN 'on' THEN 0 WHEN 'off' THEN 1 WHEN 'both' THEN 2 WHEN 'outside' THEN 3 ELSE 4 END";
+
+fn charkol_tasks_by_side_query() -> String {
+    format!(
+        "WITH side_of_each_task AS (
+            SELECT task_id, CASE WHEN COUNT(DISTINCT side) > 1 THEN 'both' ELSE MAX(side) END AS side
+            FROM charkol_task_turn GROUP BY task_id
+         ), last_finish AS (
+            SELECT task_id, agent, status FROM (
+                SELECT task_id, agent, status, {NEWEST_FIRST_IN_A_TASK} AS newest FROM charkol_task_finish
+            ) WHERE newest = 1
+         ), last_change AS (
+            SELECT task_id, kind FROM (
+                SELECT task_id, kind, {NEWEST_FIRST_IN_A_TASK} AS newest FROM charkol_task_change
+            ) WHERE newest = 1
+         ), task AS (
+            SELECT task_id FROM charkol_task_turn UNION SELECT task_id FROM charkol_task_finish
+         ), grouped_task AS (
+            SELECT task.task_id,
+                   COALESCE(side_of_each_task.side,
+                            CASE WHEN last_finish.agent = 'outside' THEN 'outside' ELSE 'none' END) AS side,
+                   last_finish.status, last_change.kind AS last_change
+            FROM task
+            LEFT JOIN side_of_each_task USING (task_id)
+            LEFT JOIN last_finish USING (task_id)
+            LEFT JOIN last_change USING (task_id)
+         ), reached_request AS (
+            SELECT DISTINCT task_id, message_id,
+                   input_tokens + cache_write_tokens + cache_read_tokens + output_tokens AS tokens
+            FROM charkol_task_request WHERE reached = 1
+         ), spend AS (
+            SELECT grouped_task.side, COUNT(DISTINCT reached_request.task_id) AS tasks_with_requests,
+                   COUNT(*) AS requests, SUM(reached_request.tokens) AS tokens
+            FROM reached_request JOIN grouped_task USING (task_id) GROUP BY grouped_task.side
+         ), calls AS (
+            SELECT grouped_task.side,
+                   COUNT(*) FILTER (WHERE calls_in_the_request = 1) AS one_call_requests,
+                   COUNT(*) FILTER (WHERE calls_in_the_request > 0) AS requests_with_tool_calls
+            FROM (
+                SELECT reached_request.task_id, reached_request.message_id,
+                       COUNT(tool_call.tool_call_id) AS calls_in_the_request
+                FROM reached_request LEFT JOIN tool_call USING (message_id)
+                GROUP BY reached_request.task_id, reached_request.message_id
+            ) JOIN grouped_task USING (task_id) GROUP BY grouped_task.side
+         ), start_task AS (
+            SELECT grouped_task.side,
+                   SUM(reread.text_bytes) AS start_task_text_bytes,
+                   SUM(reread.passage_bytes_still_in_context) AS start_task_bytes_still_in_context
+            FROM reached_request
+            JOIN tool_call USING (message_id)
+            JOIN result_reread AS reread USING (tool_call_id)
+            JOIN grouped_task USING (task_id)
+            WHERE {START_TASK_CALL}
+            GROUP BY grouped_task.side
+         )
+         SELECT grouped_task.side,
+                COUNT(*) AS tasks,
+                COALESCE(spend.tasks_with_requests, 0) AS tasks_with_requests,
+                COALESCE(spend.requests, 0) AS requests,
+                COALESCE(spend.tokens, 0) AS tokens,
+                COALESCE(start_task.start_task_text_bytes, 0) AS start_task_text_bytes,
+                COALESCE(start_task.start_task_bytes_still_in_context, 0) AS start_task_bytes_still_in_context,
+                COALESCE(calls.one_call_requests, 0) AS one_call_requests,
+                COALESCE(calls.requests_with_tool_calls, 0) AS requests_with_tool_calls,
+                COUNT(*) FILTER (WHERE grouped_task.status = 'done') AS done,
+                COUNT(*) FILTER (WHERE grouped_task.status = 'failed') AS failed,
+                COUNT(*) FILTER (WHERE grouped_task.status = 'cancelled') AS cancelled,
+                COUNT(*) FILTER (WHERE grouped_task.last_change = 'reverted') AS reverted
+         FROM grouped_task
+         LEFT JOIN spend USING (side)
+         LEFT JOIN calls USING (side)
+         LEFT JOIN start_task USING (side)
+         GROUP BY grouped_task.side
+         ORDER BY {ORDER_OF_THE_SIDES}"
+    )
+}
+
 fn sums_of_what_results_read_again() -> String {
     format!(
         "SUM(piece.carried_tokens) AS result_tokens,
@@ -147,9 +228,19 @@ impl Accounts {
              ORDER BY session.last_record_ms DESC",
             [],
         )?;
+        let charkol_tasks_by_side = self.rows(&charkol_tasks_by_side_query(), [])?;
+        let charkol_days_covered = self.one_row(
+            "SELECT MIN(at_ms) AS first_ms, MAX(at_ms) AS last_ms FROM (
+                SELECT sent_ms AS at_ms FROM charkol_task_turn
+                UNION ALL SELECT at_ms FROM charkol_task_finish
+             )",
+            [],
+        )?;
         Ok(json!({
             "totals": totals,
             "sessions": sessions,
+            "charkol_tasks_by_side": charkol_tasks_by_side,
+            "charkol_days_covered": charkol_days_covered,
         }))
     }
 
