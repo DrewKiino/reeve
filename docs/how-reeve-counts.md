@@ -30,7 +30,7 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `agent` | main thread or subagent, with the tool call that started a subagent |
 | `request_attempt` | request sent to the model |
 | `request` | request the model answered, with its token counts |
-| `tool_call` | tool call, with when it was called, when its result came back, and the request that first read the result |
+| `tool_call` | tool call, with when it was called, when its result came back, how big its result was, and the request that first read the result |
 | `bash_program` | program a Bash call ran, with its subcommand |
 | `file_touch` | file a tool call read or changed |
 | `result_reread` | tool result, with how much of its text had been seen before and where |
@@ -48,6 +48,8 @@ The transcripts stay the source of truth and reeve never changes them. The store
 The store holds sizes, names and times, not the text of a message or a tool result. Each row keeps the byte offset of its line in the transcript, so the text can be read from there.
 
 Times are milliseconds since 1970 in UTC.
+
+A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized.
 
 ## Charkol's tasks
 
