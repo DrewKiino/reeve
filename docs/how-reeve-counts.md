@@ -22,7 +22,7 @@ Reeve also records the files each call read or changed: the path given to Read, 
 
 ## What the store holds
 
-The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time.
+The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time. Rebuilding it reads only the transcripts still on disk, though, and the harness deletes old ones, so a store kept over time holds sessions a rebuild cannot bring back. A store one layout behind gains the new columns in place; a store older than that is emptied and read again.
 
 | Table | One row for each |
 |---|---|
@@ -49,7 +49,7 @@ The store holds sizes, names and times, not the text of a message or a tool resu
 
 Times are milliseconds since 1970 in UTC.
 
-A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized.
+A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized. A store that gained these columns in place leaves them empty on the tool calls it held before, meaning not measured, and fills them for every tool call read after.
 
 ## Charkol's tasks
 

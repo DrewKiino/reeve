@@ -5,6 +5,17 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 const STORE_SCHEMA_VERSION: i64 = 5;
 
+const SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES: i64 = 4;
+
+const TOOL_RESULT_MEASURES_ADDED_IN_PLACE: &str = "
+BEGIN IMMEDIATE;
+ALTER TABLE tool_call ADD COLUMN result_text_bytes INTEGER;
+ALTER TABLE tool_call ADD COLUMN result_image_count INTEGER;
+ALTER TABLE tool_call ADD COLUMN result_image_tokens INTEGER;
+PRAGMA user_version = 5;
+COMMIT;
+";
+
 const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
 CREATE TABLE IF NOT EXISTS agent_launch (
     tool_call_id TEXT PRIMARY KEY,
@@ -504,7 +515,16 @@ impl Store {
             })?;
         }
         let connection = Self::connect(store_path)?;
-        let schema_version = Self::schema_version(&connection)?;
+        let mut schema_version = Self::schema_version(&connection)?;
+        if schema_version == SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES {
+            if let Err(failure) = connection.execute_batch(TOOL_RESULT_MEASURES_ADDED_IN_PLACE) {
+                let _ = connection.execute_batch("ROLLBACK");
+                return Err(format!(
+                    "the store failed while adding the tool result measures to its tool calls: {failure}"
+                ));
+            }
+            schema_version = Self::schema_version(&connection)?;
+        }
         if schema_version == STORE_SCHEMA_VERSION {
             connection
                 .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)
