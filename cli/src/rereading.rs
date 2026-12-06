@@ -107,13 +107,17 @@ impl TranscriptLines {
             );
         }
         let file = self.open_files.get_mut(transcript_path)?;
-        file.seek(SeekFrom::Start(line_byte_offset)).ok()?;
-        let mut line = Vec::new();
-        BufReader::with_capacity(TRANSCRIPT_LINE_BUFFER_BYTES, file)
-            .read_until(LINE_END, &mut line)
-            .ok()?;
-        Some(line)
+        transcript_line_at(file, line_byte_offset)
     }
+}
+
+pub fn transcript_line_at(file: &mut File, line_byte_offset: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(line_byte_offset)).ok()?;
+    let mut line = Vec::new();
+    BufReader::with_capacity(TRANSCRIPT_LINE_BUFFER_BYTES, file)
+        .read_until(LINE_END, &mut line)
+        .ok()?;
+    Some(line)
 }
 
 pub fn measure_rereading(store: &Store, session_id: &str) -> Result<(), String> {
@@ -269,15 +273,21 @@ fn text_of_a_tool_result(line: &[u8], tool_call_id: &str) -> Option<String> {
     )
 }
 
-fn text_a_tool_call_wrote(line: &[u8], tool_call_id: &str) -> Option<String> {
+pub fn input_of_a_tool_call<'line>(line: &'line [u8], tool_call_id: &str) -> Option<&'line str> {
     let record = serde_json::from_slice::<AssistantRecord>(line).ok()?;
     let content_blocks =
         serde_json::from_str::<Vec<ContentBlock>>(record.message?.content?.get()).ok()?;
-    let input = content_blocks
-        .into_iter()
-        .find(|block| block.id.as_deref() == Some(tool_call_id))?
-        .input?
-        .get();
+    Some(
+        content_blocks
+            .into_iter()
+            .find(|block| block.id.as_deref() == Some(tool_call_id))?
+            .input?
+            .get(),
+    )
+}
+
+fn text_a_tool_call_wrote(line: &[u8], tool_call_id: &str) -> Option<String> {
+    let input = input_of_a_tool_call(line, tool_call_id)?;
     let written = serde_json::from_str::<WrittenInput>(input).ok()?;
     let texts_written: Vec<String> = written
         .content

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{Local, NaiveDate, TimeZone};
 
 use crate::accounts::AgentRun;
+use crate::parse::tool_name_without_its_server;
 
 pub const CHART_HEIGHT: f64 = 240.0;
 const PLOT_LEFT: f64 = 52.0;
@@ -234,16 +235,26 @@ pub fn draw_tokens_per_agent(
                 Some(session) => format!("session-slot-{}", session.slot),
                 None => "outside-the-shown-sessions".to_string(),
             };
-            let dot_tip = format!(
-                "{}\n{}, {} tokens\n{}",
-                run.description
-                    .as_deref()
-                    .filter(|description| !description.is_empty())
-                    .unwrap_or("Untitled agent"),
+            let description = run
+                .description
+                .as_deref()
+                .filter(|description| !description.is_empty())
+                .unwrap_or("Untitled agent");
+            let job_and_tokens = format!(
+                "{}, {} tokens",
                 job_name(&run.job),
-                compact_number(run.tokens as f64),
-                format_moment(run.started_ms)
+                compact_number(run.tokens as f64)
             );
+            let dot_tip = [
+                Some(description.to_owned()),
+                Some(job_and_tokens),
+                how_it_was_launched(run),
+                Some(format_moment(run.started_ms)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<String>>()
+            .join("\n");
             marks_over_everything.push_str(&format!(
                 "<circle class=\"dot {dot_class}\" cx=\"{}\" cy=\"{}\" r=\"{AGENT_DOT_RADIUS}\"{}></circle>",
                 pixels(x),
@@ -403,6 +414,17 @@ fn powers_of_ten_spanning(smallest: f64, largest: f64) -> Vec<f64> {
     (lowest_exponent..=highest_exponent)
         .map(|exponent| 10f64.powi(exponent))
         .collect()
+}
+
+fn how_it_was_launched(run: &AgentRun) -> Option<String> {
+    let kind = run.kind.as_deref().filter(|kind| !kind.is_empty());
+    let tool = run.launched_by_tool.as_deref().map(tool_name_without_its_server);
+    match (kind, tool) {
+        (Some(kind), Some(tool)) => Some(format!("{kind}, launched by {tool}")),
+        (Some(kind), None) => Some(kind.to_owned()),
+        (None, Some(tool)) => Some(format!("Launched by {tool}")),
+        (None, None) => None,
+    }
 }
 
 fn job_name(job: &str) -> &'static str {

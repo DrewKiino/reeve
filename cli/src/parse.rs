@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::value::RawValue;
 
+use crate::rereading::{input_of_a_tool_call, transcript_line_at};
 use crate::shell_command::{read_shell_command, FileTouched};
 use crate::store::{
     AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow,
@@ -37,7 +38,6 @@ const ATTACHMENT_WITHOUT_A_KIND: &str = "no-kind";
 const JSON_STRING_QUOTE_BYTES: usize = 2;
 const MCP_TOOL_PREFIX: &str = "mcp__";
 const MCP_SERVER_AND_TOOL_SEPARATOR: &str = "__";
-pub const SQUIRE_LAUNCHER: &str = "squire";
 const SQUIRE_SERVER_NAME_PART: &str = "squire";
 const SQUIRE_LAUNCH_TOOL_PREFIX: &str = "launch_";
 
@@ -427,7 +427,7 @@ impl FileReading<'_> {
             })?;
             self.record_what_a_tool_call_touched(tool_call_id, tool_name, block.input)?;
             if is_a_squire_launch(tool_name) {
-                self.record_agent_launch(tool_call_id, entry_ms, block.input)?;
+                self.record_agent_launch(tool_call_id, tool_name, entry_ms, block.input)?;
             }
         }
         Ok(true)
@@ -436,6 +436,7 @@ impl FileReading<'_> {
     fn record_agent_launch(
         &self,
         tool_call_id: &str,
+        tool_name: &str,
         launched_ms: i64,
         tool_input: Option<&RawValue>,
     ) -> Result<(), String> {
@@ -446,12 +447,42 @@ impl FileReading<'_> {
             tool_call_id,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
-            launcher: SQUIRE_LAUNCHER,
+            launcher: tool_name,
             kind: launch_input.and_then(|input| input.subagent_type.as_deref()),
             description: launch_input.and_then(|input| input.description.as_deref()),
             continues_an_agent: launch_input.is_some_and(|input| input.continue_agent.is_some()),
             launched_ms,
         })
+    }
+
+    fn record_the_launch_a_result_names(
+        &self,
+        tool_call_id: &str,
+        launched_session_id: &str,
+    ) -> Result<(), String> {
+        let Some(called_tool) = self.store.called_tool(tool_call_id)? else {
+            return Ok(());
+        };
+        let call_line = File::open(&called_tool.transcript_path)
+            .ok()
+            .and_then(|mut file| transcript_line_at(&mut file, called_tool.call_byte_offset));
+        let launch_input = call_line
+            .as_deref()
+            .and_then(|line| input_of_a_tool_call(line, tool_call_id))
+            .and_then(|input| serde_json::from_str::<AgentLaunchInput>(input).ok());
+        let launch_input = launch_input.as_ref();
+        self.store.insert_agent_launch(&AgentLaunchRow {
+            tool_call_id,
+            session_id: &called_tool.session_id,
+            agent_id: &called_tool.agent_id,
+            launcher: &called_tool.tool_name,
+            kind: launch_input.and_then(|input| input.subagent_type.as_deref()),
+            description: launch_input.and_then(|input| input.description.as_deref()),
+            continues_an_agent: launch_input.is_some_and(|input| input.continue_agent.is_some()),
+            launched_ms: called_tool.called_ms,
+        })?;
+        self.store
+            .record_launched_session(tool_call_id, launched_session_id)
     }
 
     fn record_what_a_tool_call_touched(
@@ -577,11 +608,18 @@ impl FileReading<'_> {
                 let launched_session_id = block
                     .content
                     .filter(|_| !block.is_error.unwrap_or(false))
-                    .and_then(|result| SESSION_ID_IN_TEXT.find(result.get()));
+                    .and_then(|result| {
+                        SESSION_ID_IN_TEXT
+                            .find_iter(result.get())
+                            .map(|session_id| session_id.as_str())
+                            .find(|session_id| *session_id != self.transcript_file.session_id)
+                    });
                 if let Some(launched_session_id) = launched_session_id {
                     if self.store.launch_awaits_its_agent(tool_call_id)? {
                         self.store
-                            .record_launched_session(tool_call_id, launched_session_id.as_str())?;
+                            .record_launched_session(tool_call_id, launched_session_id)?;
+                    } else if !self.store.launch_is_known(tool_call_id)? {
+                        self.record_the_launch_a_result_names(tool_call_id, launched_session_id)?;
                     }
                 }
             }
@@ -721,13 +759,20 @@ impl FileReading<'_> {
     }
 }
 
-fn is_a_squire_launch(tool_name: &str) -> bool {
+fn mcp_server_and_tool(tool_name: &str) -> Option<(&str, &str)> {
     tool_name
         .strip_prefix(MCP_TOOL_PREFIX)
         .and_then(|server_and_tool| server_and_tool.rsplit_once(MCP_SERVER_AND_TOOL_SEPARATOR))
-        .is_some_and(|(server, tool)| {
-            server.contains(SQUIRE_SERVER_NAME_PART) && tool.starts_with(SQUIRE_LAUNCH_TOOL_PREFIX)
-        })
+}
+
+pub fn tool_name_without_its_server(tool_name: &str) -> &str {
+    mcp_server_and_tool(tool_name).map_or(tool_name, |(_, tool)| tool)
+}
+
+fn is_a_squire_launch(tool_name: &str) -> bool {
+    mcp_server_and_tool(tool_name).is_some_and(|(server, tool)| {
+        server.contains(SQUIRE_SERVER_NAME_PART) && tool.starts_with(SQUIRE_LAUNCH_TOOL_PREFIX)
+    })
 }
 
 fn bytes_of_blocks<'line>(

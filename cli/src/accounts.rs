@@ -27,11 +27,12 @@ const JOB_OF_EACH_AGENT_KIND: [(&str, &str); 9] = [
 ];
 const JOB_OF_ANY_OTHER_KIND: &str = "other";
 const FIRST_LAUNCH_OF_AN_AGENT: &str =
-    "ORDER BY first.continues_an_agent, first.launched_ms LIMIT 1";
+    "ORDER BY first.continues_an_agent, first.launched_ms DESC LIMIT 1";
 const LAUNCH_WHOSE_AGENT_STARTED_AFTER_IT: &str = "linked_launch AS (
     SELECT launch.* FROM agent_launch AS launch
     JOIN session AS launched ON launched.session_id = launch.launched_session_id
-    WHERE launched.first_record_ms >= (
+    WHERE (launch.continues_an_agent = 1 OR launch.launched_ms <= launched.first_record_ms)
+      AND launched.first_record_ms >= (
         SELECT MIN(earliest.launched_ms) FROM agent_launch AS earliest
         WHERE earliest.session_id = launch.session_id
           AND earliest.launched_session_id = launch.launched_session_id))";
@@ -167,6 +168,8 @@ pub struct AgentRun {
     pub description: Option<String>,
     pub session_id: String,
     pub session_title: Option<String>,
+    pub kind: Option<String>,
+    pub launched_by_tool: Option<String>,
 }
 
 pub struct Accounts {
@@ -258,11 +261,16 @@ impl Accounts {
                             {FIRST_LAUNCH_OF_AN_AGENT}) AS description,
                            (SELECT first.session_id FROM linked_launch AS first
                             WHERE first.launched_session_id = launch.launched_session_id
-                            {FIRST_LAUNCH_OF_AN_AGENT}) AS launching_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS launching_session_id,
+                           (SELECT first.tool_call_id FROM linked_launch AS first
+                            WHERE first.launched_session_id = launch.launched_session_id
+                            {FIRST_LAUNCH_OF_AN_AGENT}) AS launch_tool_call_id
                     FROM linked_launch AS launch
                     GROUP BY launch.launched_session_id
                  ), agent_run AS (
                     SELECT agent.agent_type AS kind,
+                           agent.agent_type AS kind_shown,
+                           agent.started_by_tool_call_id AS launch_tool_call_id,
                            agent.description,
                            agent.session_id,
                            SUM({tokens}) AS tokens,
@@ -272,6 +280,8 @@ impl Accounts {
                     GROUP BY agent.agent_id
                     UNION ALL
                     SELECT launched.kind,
+                           {kind_named_today},
+                           launched.launch_tool_call_id,
                            launched.description,
                            launched.launching_session_id,
                            SUM({tokens}),
@@ -286,12 +296,16 @@ impl Accounts {
                         agent_run.tokens,
                         agent_run.description,
                         agent_run.session_id,
-                        COALESCE(session.custom_title, session.generated_title) AS session_title
+                        COALESCE(session.custom_title, session.generated_title) AS session_title,
+                        agent_run.kind_shown,
+                        launching_call.tool_name
                  FROM agent_run
                  LEFT JOIN session ON session.session_id = agent_run.session_id
+                 LEFT JOIN tool_call AS launching_call ON launching_call.tool_call_id = agent_run.launch_tool_call_id
                  ORDER BY agent_run.started_ms",
                 tokens = "request.input_tokens + request.output_tokens + request.cache_write_tokens + request.cache_read_tokens",
-                job = job_of_an_agent_kind("agent_run.kind")
+                job = job_of_an_agent_kind("agent_run.kind"),
+                kind_named_today = launched_kind_as_named_today("launched.kind")
             ))
             .map_err(describe_failure)?;
         let agent_runs = statement
@@ -303,6 +317,8 @@ impl Accounts {
                     description: row.get(3)?,
                     session_id: row.get(4)?,
                     session_title: row.get(5)?,
+                    kind: row.get(6)?,
+                    launched_by_tool: row.get(7)?,
                 })
             })
             .map_err(describe_failure)?;

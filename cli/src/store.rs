@@ -416,6 +416,15 @@ pub struct ToolResultRow<'row> {
     pub result_byte_offset: u64,
 }
 
+pub struct CalledTool {
+    pub tool_name: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub called_ms: i64,
+    pub transcript_path: String,
+    pub call_byte_offset: u64,
+}
+
 pub struct AgentLaunchRow<'row> {
     pub tool_call_id: &'row str,
     pub session_id: &'row str,
@@ -1012,6 +1021,39 @@ impl Store {
             })
             .or_say("recording an agent launch")?;
         Ok(())
+    }
+
+    pub fn launch_is_known(&self, tool_call_id: &str) -> Result<bool, String> {
+        self.connection
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM agent_launch WHERE tool_call_id = ?1)")
+            .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
+            .or_say("looking up an agent launch")
+    }
+
+    pub fn called_tool(&self, tool_call_id: &str) -> Result<Option<CalledTool>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT tool_call.tool_name, tool_call.session_id, tool_call.agent_id, tool_call.called_ms,
+                        transcript_file.path, tool_call.call_byte_offset
+                 FROM tool_call
+                 JOIN transcript_file ON transcript_file.transcript_file_id = tool_call.transcript_file_id
+                 WHERE tool_call.tool_call_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![tool_call_id], |row| {
+                        Ok(CalledTool {
+                            tool_name: row.get(0)?,
+                            session_id: row.get(1)?,
+                            agent_id: row.get(2)?,
+                            called_ms: row.get(3)?,
+                            transcript_path: row.get(4)?,
+                            call_byte_offset: row.get::<_, i64>(5)? as u64,
+                        })
+                    })
+                    .optional()
+            })
+            .or_say("looking up a tool call")
     }
 
     pub fn launch_awaits_its_agent(&self, tool_call_id: &str) -> Result<bool, String> {
