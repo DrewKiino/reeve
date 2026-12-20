@@ -49,9 +49,9 @@ struct MissingOrMalformedField;
 
 pub fn read_charkol_run_files(
     store: &Store,
-    event_logs_folder: &Path,
+    logs_folder: &Path,
 ) -> Result<CharkolRunFilesRead, String> {
-    let run_files = run_files_in(event_logs_folder);
+    let run_files = run_files_in(logs_folder);
     let mut files_read = CharkolRunFilesRead::default();
     for run_file in &run_files {
         store.begin()?;
@@ -73,8 +73,8 @@ pub fn read_charkol_run_files(
     Ok(files_read)
 }
 
-fn run_files_in(event_logs_folder: &Path) -> Vec<RunFile> {
-    let Ok(entries) = fs::read_dir(event_logs_folder) else {
+fn run_files_in(logs_folder: &Path) -> Vec<RunFile> {
+    let Ok(entries) = fs::read_dir(logs_folder) else {
         return Vec::new();
     };
     let mut run_files: Vec<RunFile> = entries

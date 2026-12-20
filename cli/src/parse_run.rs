@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::attribution::attribute_agent;
 use crate::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
-use crate::default_places::{charkol_dev_event_logs_folder, squire_runs_folder};
+use crate::default_places::{charkol_dev_logs_folder, squire_runs_folder};
 use crate::parse::{parse_transcript_file, RecordHandling};
 use crate::rereading::measure_rereading;
 use crate::squire_runs::link_launches_through_squire_runs;
@@ -94,8 +94,8 @@ pub fn read_new_transcript_lines(
     }) {
         eprintln!("reeve: {failure}");
     }
-    match charkol_dev_event_logs_folder()
-        .and_then(|event_logs_folder| read_charkol_run_files(store, &event_logs_folder))
+    match charkol_dev_logs_folder()
+        .and_then(|logs_folder| read_charkol_run_files(store, &logs_folder))
     {
         Ok(charkol_run_files) => run.charkol_run_files = charkol_run_files,
         Err(failure) => {

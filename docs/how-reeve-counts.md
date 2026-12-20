@@ -51,7 +51,7 @@ A tool result's size is kept three ways. `result_json_bytes` is the whole result
 
 ## Charkol's tasks
 
-Charkol Dev records its agents' tasks in its event log, in the run files under `~/Library/Application Support/com.coconutestates.Charkol.dev/event-logs`. It writes them when it is opened with `open -a "Charkol Dev" --env CHARKOL_EVENT_LOG=agent_tasks`, or with `CHARKOL_EVENT_LOG=1`, which writes every line. Each parse reads the four task lines from every run file in that folder: `agent_task_turn`, `agent_task_finished`, `agent_task_reverted` and `agent_task_reapplied`.
+Charkol Dev records its agents' tasks in its log, in the run files under `~/Library/Application Support/com.coconutestates.Charkol.dev/logs`. It writes them when it is opened with `open -a "Charkol Dev" --env CHARKOL_LOG=agent_tasks`, or with `CHARKOL_LOG=1`, which writes every line. Each parse reads the four task lines from every run file in that folder: `agent_task_turn`, `agent_task_finished`, `agent_task_reverted` and `agent_task_reapplied`.
 
 A run file is read from where the last parse of it stopped, kept in `charkol_run_file` as the bytes and lines read. Only lines that end in a line end are read; a line still being written waits for the next parse. Each row is kept once, by its run and its line number in that run, so reading a line again adds nothing. A task line that cannot be read is skipped and counted in the parse report. Times come only from the line's own `sent_ms`, `ended_ms` and `at_ms` fields.
 

@@ -1037,7 +1037,7 @@ function charkolSplitCard(sides, daysCovered) {
   if (sides.length === 0) {
     return card(
       'Charkol agents by side of the split',
-      'No Charkol task lines read yet. Open Charkol Dev with CHARKOL_EVENT_LOG=agent_tasks to record them.',
+      'No Charkol task lines read yet. Open Charkol Dev with CHARKOL_LOG=agent_tasks to record them.',
       '',
     );
   }
