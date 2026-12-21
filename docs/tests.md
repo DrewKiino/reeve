@@ -139,3 +139,22 @@ A twelfth test gave the challenger its own brief. A challenger argues against th
 | Refutations the graders confirmed | 91% | 90% | 95% | 89% |
 
 A real fault is a row a grader confirmed a refutation of, or a missing change it confirmed. Version 1 cost more because it searched more: 18% more requests, each carrying 13% more context. Version 2's batching rule changed nothing, since these agents already chain several commands into each Bash call and send reads side by side, and its recheck dropped real faults with the false ones. Version 3's output rule cut the average context per request from 171K to about 120K tokens, which more than paid for the few extra requests it made. Version 3 is the challenger's brief in squire. The prompts, reports, grades and results are in `challenger/` in the run folder.
+
+
+A thirteenth test gave the builder a reading rule: read 80 to 150 lines around the place, never whole files. It cut each request's context but raised the number of requests by about 45% on a follow-up job, so tokens went up, from 8.91M to 11.43M; on single-brief jobs the change was within noise. All 18 results built, linted and kept the rules. The rule is not in squire. The results are in `builder/` in the run folder.
+
+
+A fourteenth test moved the point where a builder compacts its context from `claude`'s normal limit, about 367K tokens, to about 100K, set with `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=50`. Two jobs were run at both limits. The first is a five-message build of one quiver feature, two builders at each limit, graded against 44 requirements. The second forks a recorded Unified Canvas builder just before its seventh message, three fixes from a fix review, and runs four copies of that message, graded blind against 17 requirements, seven of them standing rules from earlier messages.
+
+| Run | Limit | Tokens | Compactions | Requirements met |
+|---|---|---|---|---|
+| Quiver, builder 1 | normal | 11.06M | 0 | 44 of 44 |
+| Quiver, builder 2 | normal | 10.03M | 0 | 43 of 44, the last fixed by the fifth message |
+| Quiver, builder 3 | about 100K | 4.61M | 5 | 44 of 44 |
+| Quiver, builder 4 | about 100K | 5.54M | 5 | 43 of 44, the last fixed by the fifth message |
+| Fork, all items done | normal | 34.2M | 1 | 17 of 17 |
+| Fork, all items done | about 100K | 12.0M | 7 | 16 of 17, one partly |
+| Fork, stopped at item 2 | normal | 22.1M | 0 | 14 of 17 |
+| Fork, stopped at item 2 | about 100K | 5.4M | 3 | 14 of 17 |
+
+The lower limit used 52% fewer tokens on the quiver job and 65% and 76% fewer on the fork, comparing copies that ended the same way. Every standing rule held in every copy after every compaction, and no agent stopped on "Autocompact is thrashing". The fork's item 2 asked a copy to match a reference draw that is itself wrong, so the copies split on it by judgment at both limits: two stopped with a reason the graders upheld. Each job ran one or two agents per limit, so the size of the saving is not exact. Builders and spikers in squire compact at about 100K. Notes pushed back to the builder after each compaction were tried in the same test and saved nothing that could be told from noise. The briefs, reports and grades are in `notes/` and `fork7/` in the run folder.
