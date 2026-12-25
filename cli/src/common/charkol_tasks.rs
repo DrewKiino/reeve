@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::store::{
+use crate::common::store::{
     CharkolLineKey, CharkolRunFileProgress, CharkolTaskChangeRow, CharkolTaskFinishRow,
     CharkolTaskTurnRow, Store,
 };

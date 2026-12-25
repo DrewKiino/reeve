@@ -5,8 +5,8 @@ use std::sync::{Arc, LazyLock};
 use regex::Regex;
 use resvg::{tiny_skia, usvg};
 
-use crate::accounts::AgentRun;
-use crate::agent_chart::{draw_tokens_per_agent, escape_markup, Audience, CHART_HEIGHT};
+use crate::common::accounts::AgentRun;
+use crate::common::agent_chart::{draw_tokens_per_agent, escape_markup, Audience, CHART_HEIGHT};
 
 const SITE_STYLES: &str = include_str!("site/site.css");
 const DARK_THEME_OPENING: &str = "@media (prefers-color-scheme: dark)";

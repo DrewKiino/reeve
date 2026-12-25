@@ -4,8 +4,8 @@ use rusqlite::types::Value as SqliteValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
 use serde_json::{json, Map, Number, Value};
 
-use crate::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
-use crate::transcript_text::what_a_tool_call_did;
+use crate::common::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
+use crate::common::transcript_text::what_a_tool_call_did;
 
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
 const MILLISECONDS_PER_HOUR: i64 = 3_600_000;

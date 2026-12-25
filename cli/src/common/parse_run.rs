@@ -3,14 +3,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::attribution::attribute_agent;
-use crate::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
-use crate::default_places::{charkol_dev_logs_folder, squire_runs_folder};
-use crate::parse::{parse_transcript_file, RecordHandling};
-use crate::rereading::measure_rereading;
-use crate::squire_runs::link_launches_through_squire_runs;
-use crate::store::Store;
-use crate::transcript_files::transcript_files_under;
+use crate::common::attribution::attribute_agent;
+use crate::common::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
+use crate::common::default_places::{charkol_dev_logs_folder, squire_runs_folder};
+use crate::common::parse::{parse_transcript_file, RecordHandling};
+use crate::common::rereading::measure_rereading;
+use crate::common::squire_runs::link_launches_through_squire_runs;
+use crate::common::store::Store;
+use crate::common::transcript_files::transcript_files_under;
 
 const BYTES_PER_MEGABYTE: f64 = 1_048_576.0;
 

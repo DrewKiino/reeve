@@ -18,7 +18,7 @@ Reeve compares the text of every tool result with everything read or written ear
 
 Text matches by passage: a line together with the line before it, with line numbers and surrounding spaces removed. Matching single lines gives a slightly higher figure, and the page shows both. A result's tokens are split by the share of its text in each group.
 
-Reeve also records the files each call read or changed: the path given to Read, Edit and Write, and the paths in Bash commands that print or search files, write through a redirect, or run `sed -i`, `cp`, `mv`, `rm`, `tee` or `touch`. Two limits follow from that. A change made by a script the agent ran is not seen. The same file in two checkouts is two paths.
+Reeve also records the files each call read or changed: the path given to Read, Edit and Write, and the paths in Bash commands that print or search files, write through a redirect, or run `sed -i`, `cp`, `mv`, `rm`, `tee` or `touch`. Two limits follow from that. A change made by a script the agent ran is not seen. The same file in two checkouts is two paths. On Windows, `C:\code\a.rs`, `C:/code/a.rs` and Git Bash's `/c/code/a.rs` are one path, kept as `C:/code/a.rs`.
 
 ## What the store holds
 
@@ -51,7 +51,7 @@ A tool result's size is kept three ways. `result_json_bytes` is the whole result
 
 ## Charkol's tasks
 
-Charkol Dev records its agents' tasks in its log, in the run files under `~/Library/Application Support/com.coconutestates.Charkol.dev/logs`. It writes them when it is opened with `open -a "Charkol Dev" --env CHARKOL_LOG=agent_tasks`, or with `CHARKOL_LOG=1`, which writes every line. Each parse reads the four task lines from every run file in that folder: `agent_task_turn`, `agent_task_finished`, `agent_task_reverted` and `agent_task_reapplied`.
+Charkol Dev records its agents' tasks in its log, in the run files under `~/Library/Application Support/com.coconutestates.Charkol.dev/logs` on a Mac and `%LOCALAPPDATA%\com.coconutestates.Charkol.dev\logs` on Windows. It writes them when it is opened with `open -a "Charkol Dev" --env CHARKOL_LOG=agent_tasks`, or with `CHARKOL_LOG=1`, which writes every line. Each parse reads the four task lines from every run file in that folder: `agent_task_turn`, `agent_task_finished`, `agent_task_reverted` and `agent_task_reapplied`.
 
 A run file is read from where the last parse of it stopped, kept in `charkol_run_file` as the bytes and lines read. Only lines that end in a line end are read; a line still being written waits for the next parse. Each row is kept once, by its run and its line number in that run, so reading a line again adds nothing. A task line that cannot be read is skipped and counted in the parse report. Times come only from the line's own `sent_ms`, `ended_ms` and `at_ms` fields.
 

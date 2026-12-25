@@ -12,7 +12,7 @@ cd reeve
 make build
 ```
 
-The program is `target/release/reeve`. It needs Rust, which picks up the version in `rust-toolchain.toml` by itself.
+The program is `target/release/reeve`, or `reeve.exe` on Windows, where `cargo build --release` does the same as `make build`. It needs Rust, which picks up the version in `rust-toolchain.toml` by itself.
 
 ## Use
 
