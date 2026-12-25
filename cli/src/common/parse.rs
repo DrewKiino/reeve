@@ -6,20 +6,21 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::value::RawValue;
 
-use crate::rereading::{input_of_a_tool_call, transcript_line_at};
-use crate::shell_command::{read_shell_command, FileTouched};
-use crate::store::{
+use crate::common::rereading::{input_of_a_tool_call, transcript_line_at};
+use crate::common::shell_command::{read_shell_command, FileTouched};
+use crate::common::store::{
     AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow,
     PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow,
     TranscriptFileProgress,
 };
-use crate::timestamp::unix_milliseconds_from_iso_timestamp;
-use crate::tool_result_pictures::{measure_tool_result, ToolResultMeasure};
-use crate::transcript_files::TranscriptFile;
-use crate::transcript_records::{
+use crate::common::timestamp::unix_milliseconds_from_iso_timestamp;
+use crate::common::tool_result_pictures::{measure_tool_result, ToolResultMeasure};
+use crate::common::transcript_files::TranscriptFile;
+use crate::common::transcript_records::{
     AgentLaunchInput, ApiRequestRecord, AssistantRecord, AttachmentRecord, CompactBoundaryRecord,
     ContentBlock, CostStateRecord, RecordHead, TitleRecord, ToolInput, UserRecord,
 };
+use crate::sys::{home_folder, in_one_spelling};
 
 const READ_BUFFER_BYTES: usize = 1 << 20;
 const LINE_END: u8 = b'\n';
@@ -30,7 +31,6 @@ const BASH_TOOL_NAME: &str = "Bash";
 const TOOL_THAT_READS_A_FILE: &str = "Read";
 const TOOLS_THAT_CHANGE_THE_FILE_THEY_NAME: [&str; 4] =
     ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-const HOME_DIRECTORY_VARIABLE: &str = "HOME";
 const TOOL_RESULT_BLOCK: &str = "tool_result";
 const TEXT_BLOCK: &str = "text";
 const THINKING_BLOCK: &str = "thinking";
@@ -162,7 +162,7 @@ pub fn parse_transcript_file(
         session_facts: SessionFacts::default(),
         harness_version: None,
         working_directory: None,
-        home_directory: std::env::var(HOME_DIRECTORY_VARIABLE).ok(),
+        home_directory: home_folder().and_then(|home| home.to_str().map(in_one_spelling)),
     };
     store.begin()?;
     let read_from_byte = if file_length < checkpoint.bytes_read {
@@ -272,7 +272,7 @@ impl FileReading<'_> {
         if head.version.is_some() {
             self.harness_version = head.version;
         }
-        if let Some(working_directory) = head.cwd {
+        if let Some(working_directory) = head.cwd.as_deref().map(in_one_spelling) {
             if self.session_facts.working_directory.is_none() && self.transcript_file.is_main_thread
             {
                 self.session_facts.working_directory = Some(working_directory.clone());
@@ -506,7 +506,7 @@ impl FileReading<'_> {
                 .file_path
                 .or(tool_input.notebook_path)
                 .map(|path| FileTouched {
-                    path,
+                    path: in_one_spelling(&path),
                     was_changed: changes_the_file_it_names,
                 })
                 .into_iter()

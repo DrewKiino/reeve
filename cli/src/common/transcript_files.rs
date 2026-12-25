@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::transcript_records::SubagentMeta;
+use crate::common::transcript_records::SubagentMeta;
 
 const TRANSCRIPT_EXTENSION: &str = "jsonl";
 const SUBAGENTS_FOLDER_NAME: &str = "subagents";

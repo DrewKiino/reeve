@@ -1,3 +1,5 @@
+use crate::sys::{in_one_spelling, last_path_part, parts_below_the_root, program_named_by};
+
 const WORDS_BEFORE_A_PROGRAM: [&str; 9] = [
     "do", "then", "else", "elif", "if", "while", "until", "!", "{",
 ];
@@ -476,9 +478,9 @@ fn names_one_file(path: &str) -> bool {
         && !path.chars().all(|character| character.is_ascii_digit())
 }
 
-fn without_dot_parts(absolute_path: &str) -> String {
+fn without_dot_parts(root: &str, parts: &str) -> String {
     let mut kept_parts: Vec<&str> = Vec::new();
-    for part in absolute_path.split('/') {
+    for part in parts.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -487,7 +489,7 @@ fn without_dot_parts(absolute_path: &str) -> String {
             _ => kept_parts.push(part),
         }
     }
-    format!("/{}", kept_parts.join("/"))
+    format!("{root}/{}", kept_parts.join("/"))
 }
 
 #[derive(Default)]
@@ -514,10 +516,14 @@ impl NamesTheCommandDefines {
         if !names_one_file(&path) {
             return None;
         }
-        if path.starts_with('/') {
-            return Some(without_dot_parts(&path));
+        let path = in_one_spelling(&path);
+        if let Some((root, parts)) = parts_below_the_root(&path) {
+            return Some(without_dot_parts(root, parts));
         }
-        Some(without_dot_parts(&format!("{}/{path}", directory?)))
+        let below_the_directory = format!("{}/{path}", directory?);
+        let (root, parts) =
+            parts_below_the_root(&below_the_directory).unwrap_or(("", &below_the_directory));
+        Some(without_dot_parts(root, parts))
     }
 
     fn value_of(&self, variable_name: &str) -> Option<&str> {
@@ -602,11 +608,11 @@ impl NamesTheCommandDefines {
                 }
                 continue;
             }
-            if !PROGRAMS_THAT_RUN_ANOTHER_PROGRAM.contains(&last_path_part(first_word)) {
+            if !PROGRAMS_THAT_RUN_ANOTHER_PROGRAM.contains(&program_named_by(first_word)) {
                 break;
             }
             let takes_a_duration_first =
-                last_path_part(first_word) == PROGRAM_THAT_TAKES_A_DURATION_FIRST;
+                program_named_by(first_word) == PROGRAM_THAT_TAKES_A_DURATION_FIRST;
             remaining_words = &remaining_words[1..];
             while remaining_words
                 .first()
@@ -634,7 +640,7 @@ impl NamesTheCommandDefines {
                 return self.program_started_by(&words_with_the_value, variables_followed + 1);
             }
         }
-        let program = last_path_part(program_word);
+        let program = program_named_by(program_word);
         if program.is_empty() {
             return None;
         }
@@ -731,10 +737,6 @@ fn is_a_plain_word(word: &str) -> bool {
         && word.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
         })
-}
-
-fn last_path_part(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
 }
 
 struct SimpleCommand {

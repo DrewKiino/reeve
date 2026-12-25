@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rusqlite::{params, Connection};
 
-use crate::store::Store;
+use crate::common::store::Store;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PieceKind {

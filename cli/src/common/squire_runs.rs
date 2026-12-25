@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::store::{SquireRunRow, Store};
+use crate::common::store::{SquireRunRow, Store};
 
 const WHAT_SQUIRE_WAS_ASKED_FILE: &str = "asked.json";
 

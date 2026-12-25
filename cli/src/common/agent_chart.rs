@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Local, NaiveDate, TimeZone};
 
-use crate::accounts::AgentRun;
-use crate::parse::tool_name_without_its_server;
+use crate::common::accounts::AgentRun;
+use crate::common::parse::tool_name_without_its_server;
 
 pub const CHART_HEIGHT: f64 = 240.0;
 const PLOT_LEFT: f64 = 52.0;

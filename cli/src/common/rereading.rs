@@ -5,8 +5,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use rusqlite::{params, Connection};
 
-use crate::store::Store;
-use crate::transcript_records::{
+use crate::common::store::Store;
+use crate::common::transcript_records::{
     AssistantRecord, ContentBlock, TextPart, UserRecord, WrittenInput,
 };
 
