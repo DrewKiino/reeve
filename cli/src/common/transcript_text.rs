@@ -1,10 +1,5 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
-
 use serde_json::Value;
 
-const LINE_END: u8 = b'\n';
 const LONGEST_SUMMARY_CHARACTERS: usize = 140;
 const INPUT_FIELDS_THAT_SAY_WHAT_A_CALL_DID: [&str; 10] = [
     "file_path",
@@ -19,16 +14,8 @@ const INPUT_FIELDS_THAT_SAY_WHAT_A_CALL_DID: [&str; 10] = [
     "message",
 ];
 
-pub fn what_a_tool_call_did(
-    transcript_path: &Path,
-    line_byte_offset: u64,
-    tool_call_id: &str,
-) -> Option<String> {
-    let mut reader = BufReader::new(File::open(transcript_path).ok()?);
-    reader.seek(SeekFrom::Start(line_byte_offset)).ok()?;
-    let mut line = Vec::new();
-    reader.read_until(LINE_END, &mut line).ok()?;
-    let record: Value = serde_json::from_slice(&line).ok()?;
+pub fn what_a_tool_call_did(line: &[u8], tool_call_id: &str) -> Option<String> {
+    let record: Value = serde_json::from_slice(line).ok()?;
     let input = record
         .get("message")?
         .get("content")?

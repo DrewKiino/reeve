@@ -1,6 +1,6 @@
 ![reeve](assets/hero.jpg)
 
-Reeve shows where your Claude Code agents spend their time and tokens. It reads your session transcripts into its own SQLite file and serves the accounts as a local website.
+Reeve shows where your Claude Code agents spend their time and tokens. It keeps every line of your session transcripts in its own SQLite file, where you can query them with SQL, and serves the accounts as a local website.
 
 A reeve was the manor official who kept the accounts and answered for them at the yearly audit.
 
@@ -20,11 +20,38 @@ The program is `target/release/reeve`, or `reeve.exe` on Windows, where `cargo b
 reeve serve
 ```
 
-Reeve reads every transcript under `~/.claude/projects`, then shows the accounts at `http://127.0.0.1:7333`. Only this machine can open it. Each later run reads only what the transcripts have gained.
+Reeve reads every transcript in the Claude folders it watches, `~/.claude` to begin with, then shows the accounts at `http://127.0.0.1:7333`. Only this machine can open it. Each later run reads only what the transcripts have gained.
 
-`reeve parse` reads without serving. `--rebuild` reads everything again, and `--store FILE` keeps the store somewhere else.
+`reeve parse` reads without serving. `--rebuild` makes every table again from the lines the store keeps, and `--store FILE` keeps the store somewhere else, which is `~/.reeve/reeve.sqlite` otherwise.
 
 `reeve export tokens-per-agent` saves the overview's tokens per agent chart as a PNG, `tokens-per-agent.png` in this folder unless `--out FILE` names another.
+
+### Keep reading in the background
+
+```
+reeve farm start
+reeve farm stop
+reeve status
+```
+
+`farm start` reads new lines within seconds of their being written, and starts again after a restart. `farm stop` turns that off until the next `farm start`. `status` shows whether the farm is on, the folders it watches, and how much of each is not read yet.
+
+```
+reeve farm add ~/.claude-2 --name second
+reeve farm remove second
+```
+
+`farm add` watches another Claude folder. A session that is in two folders is kept once, and `agent_run.folders` names both.
+
+### Ask questions
+
+```
+reeve query "SELECT author, text FROM message ORDER BY at_ms DESC LIMIT 20"
+```
+
+`--json` answers as JSON. A question cannot change the store. [What the store holds](docs/how-reeve-counts.md#what-the-store-holds) lists the tables.
+
+`reeve check` rebuilds every transcript from the store and compares it with the file.
 
 ## What it shows
 

@@ -22,10 +22,21 @@ Reeve also records the files each call read or changed: the path given to Read, 
 
 ## What the store holds
 
-The transcripts stay the source of truth and reeve never changes them. The store is a copy that can be deleted and rebuilt at any time. Rebuilding it reads only the transcripts still on disk, though, and the harness deletes old ones, so a store kept over time holds sessions a rebuild cannot bring back. A store one layout behind gains the new columns in place; a store older than that is emptied and read again.
+The store keeps every line of every transcript it reads, so it holds sessions whose transcripts the harness has deleted. Reeve never changes a transcript. The other tables are made from the kept lines, and `reeve parse --rebuild` makes them again without the transcripts.
+
+Keys, passwords and tokens in shapes reeve recognises are replaced with `[secret removed by reeve]` before a line is kept. A secret in any other shape is kept as it was written, so the store is as private as the transcripts are.
+
+A store from an older layout is set aside beside the new one, as `reeve.sqlite.layout-N`, and never deleted.
 
 | Table | One row for each |
 |---|---|
+| `record` | line of a transcript, compressed. `record_json(record_id)` in a query gives its text |
+| `message` | message, with its text and its author: `person`, `session` (the model in a main session), `launcher` (what a launched agent was told), `agent` (the model in a launched agent), `another session` or `harness` |
+| `agent_run` | session or subagent, with who launched it, the main session it belongs to, its kind and title, the folders it is in, and its active minutes |
+| `file_change` | file an edit changed, with the lines added and removed |
+| `git_action` | commit, push, merge, rebase or pull request change |
+| `ticket_action` | `gh issue` or `gh project` command that changed a ticket |
+| `claude_folder` | Claude folder reeve reads |
 | `session` | session, with its title and the harness's own cost and duration totals |
 | `agent` | main thread or subagent, with the tool call that started a subagent |
 | `request_attempt` | request sent to the model |
@@ -43,7 +54,17 @@ The transcripts stay the source of truth and reeve never changes them. The store
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
 
-The store holds sizes, names and times, not the text of a message or a tool result. Each row keeps the byte offset of its line in the transcript, so the text can be read from there.
+`message_search` is a full-text index of the messages. `tool_result(tool_call_id)` in a query gives the text a tool returned. These two questions list every agent under a session, and search what was said:
+
+```sql
+SELECT agent_id, kind, title, active_minutes FROM agent_run WHERE main_session = 'SESSION' ORDER BY first_ms;
+
+SELECT author, text FROM message_search
+JOIN message ON message.message_row_id = message_search.rowid
+WHERE message_search MATCH 'scrolling';
+```
+
+An active minute is a minute in which the agent wrote at least one line.
 
 Times are milliseconds since 1970 in UTC.
 
@@ -77,7 +98,7 @@ Compactions are counted from the transcripts, in `compaction`, not from Charkol'
 
 The site's table groups tasks by the side their turns ran on. A task whose turns ran on both sides gets its own row, a task no side applies to is grouped as outside when an outside agent finished it and as no side otherwise. Done, failed and cancelled come from a task's last finish line, and reverted counts tasks whose last change was a revert. A turn whose order never reached its agent counts toward outcomes but adds no tokens.
 
-`reeve parse --rebuild` refuses while the store holds Charkol turns, since the run files they came from may be gone.
+`reeve parse --rebuild` leaves the Charkol tables as they are, since the run files they came from may be gone.
 
 ## What a parse reports
 

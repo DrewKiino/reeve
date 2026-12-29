@@ -7,6 +7,7 @@ use crate::common::accounts::Accounts;
 use crate::common::agent_chart::{draw_tokens_per_agent, format_day, Audience};
 use crate::common::parse_run::read_new_transcript_lines;
 use crate::common::store::Store;
+use crate::common::writing_turn::WritingTurn;
 
 const LOOPBACK_ADDRESS: &str = "127.0.0.1";
 const SITE_PAGE: &str = include_str!("site/index.html");
@@ -140,12 +141,23 @@ impl Site<'_> {
     }
 
     fn read_new_lines_reply(&self) -> Result<Reply, String> {
+        let Some(_turn) = self.turn_to_write()? else {
+            return Ok(Reply::json(&json!({
+                "lines_added": 0,
+                "files_with_new_lines": 0,
+                "headline": "the farm reads new lines by itself",
+            })));
+        };
         let parse_run = read_new_transcript_lines(self.store, self.transcript_paths)?;
         Ok(Reply::json(&json!({
             "lines_added": parse_run.lines_added,
             "files_with_new_lines": parse_run.files_with_new_lines,
             "headline": parse_run.headline(),
         })))
+    }
+
+    fn turn_to_write(&self) -> Result<Option<WritingTurn>, String> {
+        WritingTurn::take(self.store_path)
     }
 
     fn was_sent_by_this_site(&self, request: &Request) -> bool {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::sync::LazyLock;
@@ -6,7 +6,15 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::value::RawValue;
 
-use crate::common::rereading::{input_of_a_tool_call, transcript_line_at};
+use crate::common::claude_folders::folder_holding;
+use crate::common::conversation::{
+    record_message, record_ticket_action, record_what_a_tool_changed, who_wrote_a_prompt, Author,
+    MessageWritten, PromptMarks, ToolOutcome, WhereItHappened, ENTRY_POINT_OF_THE_TERMINAL,
+    ORIGIN_OF_A_PERSON,
+};
+use crate::common::kept_lines::{LinePacker, LineToKeep, LineUnpacker};
+use crate::common::rereading::input_of_a_tool_call;
+use crate::common::secrets::without_secrets;
 use crate::common::shell_command::{read_shell_command, FileTouched};
 use crate::common::store::{
     AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow,
@@ -35,6 +43,7 @@ const TOOL_RESULT_BLOCK: &str = "tool_result";
 const TEXT_BLOCK: &str = "text";
 const THINKING_BLOCK: &str = "thinking";
 const ATTACHMENT_WITHOUT_A_KIND: &str = "no-kind";
+const ATTACHMENT_SENT_WHILE_BUSY: &str = "queued_command";
 const JSON_STRING_QUOTE_BYTES: usize = 2;
 const MCP_TOOL_PREFIX: &str = "mcp__";
 const MCP_SERVER_AND_TOOL_SEPARATOR: &str = "__";
@@ -46,14 +55,17 @@ static SESSION_ID_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the session id pattern is a valid regular expression")
 });
 
-const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 21] = [
+const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 25] = [
     "agent-name",
+    "agent-setting",
     "api-request-blob",
+    "api-request-route",
     "api-request-shape",
     "artifact-autoreact-ledger",
     "artifact-comment-monitor",
     "atis-latch",
     "bridge-session",
+    "call-started",
     "data-flow-incomplete",
     "data-flow-records",
     "derived-from",
@@ -64,18 +76,24 @@ const RECORD_TYPES_SKIPPED_ON_PURPOSE: [&str; 21] = [
     "history-suppression",
     "last-prompt",
     "mode",
+    "permission-mode",
     "pr-link",
     "queue-operation",
     "session-owner",
     "tools-used",
 ];
 
-const SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE: [&str; 5] = [
+const SYSTEM_SUBTYPES_SKIPPED_ON_PURPOSE: [&str; 10] = [
     "api_error",
+    "away_summary",
+    "bridge_status",
     "informational",
     "local_command",
     "model_refusal_fallback",
+    "permission_retry",
+    "scheduled_task_fire",
     "stop_hook_summary",
+    "turn_duration",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +123,7 @@ pub struct RecordTypeTally {
 pub struct FileParseOutcome {
     pub bytes_added: u64,
     pub lines_added: u64,
+    pub lines_never_seen_before: u64,
     pub unparseable_lines: u64,
     pub was_read_again_from_its_first_line: bool,
     pub synthetic_assistant_entries: u64,
@@ -135,55 +154,126 @@ struct FileReading<'reading> {
     harness_version: Option<String>,
     working_directory: Option<String>,
     home_directory: Option<String>,
+    was_launched_by_an_agent: bool,
+    record_id: i64,
 }
 
 pub fn parse_transcript_file(
     store: &Store,
+    line_packer: &mut LinePacker,
     transcript_file: &TranscriptFile,
 ) -> Result<FileParseOutcome, String> {
     let transcript_path = transcript_file.path.display().to_string();
-    let checkpoint = store.transcript_file_checkpoint(
-        &transcript_path,
-        &transcript_file.session_id,
-        &transcript_file.agent_id,
-    )?;
     let file = File::open(&transcript_file.path)
         .map_err(|error| format!("{transcript_path} cannot be opened: {error}"))?;
     let file_length = file
         .metadata()
         .map_err(|error| format!("{transcript_path} cannot be measured: {error}"))?
         .len();
-    let mut reading = FileReading {
-        store,
-        transcript_file,
-        transcript_file_id: checkpoint.transcript_file_id,
-        outcome: FileParseOutcome::default(),
-        request_is_held_by_another_file: HashMap::new(),
-        session_facts: SessionFacts::default(),
-        harness_version: None,
-        working_directory: None,
-        home_directory: home_folder().and_then(|home| home.to_str().map(in_one_spelling)),
-    };
     store.begin()?;
-    let read_from_byte = if file_length < checkpoint.bytes_read {
-        None
-    } else {
-        Some(checkpoint.bytes_read)
-    };
-    match reading.read_new_lines(file, read_from_byte) {
-        Ok(()) => {
-            store.commit()?;
+    let outcome = folder_holding(store, &transcript_path)
+        .and_then(|claude_folder_id| {
+            store.transcript_file_checkpoint(&transcript_path, transcript_file, claude_folder_id)
+        })
+        .and_then(|checkpoint| {
+            let read_from_byte =
+                (file_length >= checkpoint.bytes_read).then_some(checkpoint.bytes_read);
+            let mut reading =
+                FileReading::of(store, transcript_file, checkpoint.transcript_file_id)?;
+            reading.read_new_lines(line_packer, file, read_from_byte)?;
             Ok(reading.outcome)
+        });
+    finish(store, outcome)
+}
+
+pub fn read_kept_lines_again(
+    store: &Store,
+    line_unpacker: &LineUnpacker,
+    transcript_file: &TranscriptFile,
+    transcript_file_id: i64,
+    records_read_again: &mut HashSet<i64>,
+) -> Result<FileParseOutcome, String> {
+    let kept_lines: Vec<(u64, i64)> = store
+        .connection()
+        .prepare_cached(
+            "SELECT byte_offset, record_id FROM transcript_line WHERE transcript_file_id = ?1 ORDER BY byte_offset",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([transcript_file_id], |row| {
+                    Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
+                })?
+                .collect()
+        })
+        .map_err(|error| format!("the store failed while listing a transcript's lines: {error}"))?;
+    store.begin()?;
+    let outcome =
+        FileReading::of(store, transcript_file, transcript_file_id).and_then(|mut reading| {
+            for (byte_offset, record_id) in kept_lines {
+                if !records_read_again.insert(record_id) {
+                    continue;
+                }
+                let line = line_unpacker
+                    .line_of_a_record(store.connection(), record_id)?
+                    .ok_or("a transcript line names a record that is not kept")?;
+                if !line.is_empty() {
+                    reading.record_id = record_id;
+                    reading.read_line(&line, byte_offset, serde_json::from_slice(&line).ok())?;
+                    reading.outcome.lines_never_seen_before += 1;
+                }
+            }
+            reading.write_what_the_lines_add_up_to()?;
+            Ok(reading.outcome)
+        });
+    finish(store, outcome)
+}
+
+fn finish(
+    store: &Store,
+    outcome: Result<FileParseOutcome, String>,
+) -> Result<FileParseOutcome, String> {
+    match outcome {
+        Ok(outcome) => {
+            store.commit()?;
+            Ok(outcome)
         }
-        Err(store_failure) => {
+        Err(failure) => {
             store.roll_back();
-            Err(store_failure)
+            Err(failure)
         }
     }
 }
 
-impl FileReading<'_> {
-    fn read_new_lines(&mut self, file: File, read_from_byte: Option<u64>) -> Result<(), String> {
+impl<'reading> FileReading<'reading> {
+    fn of(
+        store: &'reading Store,
+        transcript_file: &'reading TranscriptFile,
+        transcript_file_id: i64,
+    ) -> Result<FileReading<'reading>, String> {
+        let reading = FileReading {
+            store,
+            transcript_file,
+            transcript_file_id,
+            outcome: FileParseOutcome::default(),
+            request_is_held_by_another_file: HashMap::new(),
+            session_facts: SessionFacts::default(),
+            harness_version: None,
+            working_directory: None,
+            home_directory: home_folder().and_then(|home| home.to_str().map(in_one_spelling)),
+            was_launched_by_an_agent: !transcript_file.is_main_thread
+                || store.is_known_as_launched(&transcript_file.agent_id)?,
+            record_id: 0,
+        };
+        reading.record_session_and_agent()?;
+        Ok(reading)
+    }
+
+    fn read_new_lines(
+        &mut self,
+        line_packer: &mut LinePacker,
+        file: File,
+        read_from_byte: Option<u64>,
+    ) -> Result<(), String> {
         let transcript_path = self.transcript_file.path.display().to_string();
         let first_new_byte = match read_from_byte {
             Some(first_new_byte) => first_new_byte,
@@ -194,7 +284,6 @@ impl FileReading<'_> {
                 0
             }
         };
-        self.record_session_and_agent()?;
         let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
         reader
             .seek(SeekFrom::Start(first_new_byte))
@@ -213,16 +302,50 @@ impl FileReading<'_> {
             if line_with_its_end.last() != Some(&LINE_END) {
                 break;
             }
-            let line = &line_with_its_end[..line_with_its_end.len() - 1];
+            let line = without_secrets(&line_with_its_end[..line_with_its_end.len() - 1]);
+            let head = serde_json::from_slice::<RecordHead>(&line).ok();
+            let kept_line = line_packer.keep_line(
+                self.store.connection(),
+                &LineToKeep {
+                    transcript_file_id: self.transcript_file_id,
+                    byte_offset: line_byte_offset,
+                    session_id: &self.transcript_file.session_id,
+                    agent_id: &self.transcript_file.agent_id,
+                    record_type: head.as_ref().and_then(|head| head.record_type.as_deref()),
+                    at_ms: head
+                        .as_ref()
+                        .and_then(|head| head.timestamp.as_deref())
+                        .and_then(unix_milliseconds_from_iso_timestamp),
+                    line: &line,
+                },
+            )?;
             if !line.is_empty() {
-                self.read_line(line, line_byte_offset)?;
                 self.outcome.lines_added += 1;
+                if !kept_line.was_already_kept {
+                    self.outcome.lines_never_seen_before += 1;
+                    self.record_id = kept_line.record_id;
+                    self.read_line(&line, line_byte_offset, head)?;
+                }
             }
             line_byte_offset += line_byte_count as u64;
         }
         self.outcome.bytes_added = line_byte_offset - first_new_byte;
-        self.store
-            .apply_session_facts(&self.transcript_file.session_id, &self.session_facts)?;
+        self.write_what_the_lines_add_up_to()?;
+        self.store.advance_transcript_file(&TranscriptFileProgress {
+            transcript_file_id: self.transcript_file_id,
+            bytes_read: line_byte_offset,
+            lines_added: self.outcome.lines_added,
+            unparseable_lines_added: self.outcome.unparseable_lines,
+            harness_version: self.harness_version.as_deref(),
+        })
+    }
+
+    fn write_what_the_lines_add_up_to(&self) -> Result<(), String> {
+        self.store.apply_session_facts(
+            &self.transcript_file.session_id,
+            &self.transcript_file.agent_id,
+            &self.session_facts,
+        )?;
         for (record_type, tally) in &self.outcome.record_type_tallies {
             self.store.add_record_type_count(
                 self.transcript_file_id,
@@ -232,13 +355,15 @@ impl FileReading<'_> {
                 tally.byte_count,
             )?;
         }
-        self.store.advance_transcript_file(&TranscriptFileProgress {
-            transcript_file_id: self.transcript_file_id,
-            bytes_read: line_byte_offset,
-            lines_added: self.outcome.lines_added,
-            unparseable_lines_added: self.outcome.unparseable_lines,
-            harness_version: self.harness_version.as_deref(),
-        })
+        Ok(())
+    }
+
+    fn where_it_happened(&self) -> WhereItHappened<'reading> {
+        WhereItHappened {
+            record_id: self.record_id,
+            session_id: &self.transcript_file.session_id,
+            agent_id: &self.transcript_file.agent_id,
+        }
     }
 
     fn record_session_and_agent(&self) -> Result<(), String> {
@@ -259,8 +384,13 @@ impl FileReading<'_> {
         })
     }
 
-    fn read_line(&mut self, line: &[u8], line_byte_offset: u64) -> Result<(), String> {
-        let Ok(head) = serde_json::from_slice::<RecordHead>(line) else {
+    fn read_line(
+        &mut self,
+        line: &[u8],
+        line_byte_offset: u64,
+        head: Option<RecordHead>,
+    ) -> Result<(), String> {
+        let Some(head) = head else {
             self.outcome.unparseable_lines += 1;
             return Ok(());
         };
@@ -405,7 +535,33 @@ impl FileReading<'_> {
         if !content_blocks_were_understood {
             return Ok(false);
         }
-        for block in content_blocks {
+        for (position, block) in content_blocks.into_iter().enumerate() {
+            let written = match block.block_type.as_deref() {
+                Some(TEXT_BLOCK) => block.text.map(|text| ("reply", text)),
+                Some(THINKING_BLOCK) => block.thinking.map(|thinking| ("thinking", thinking)),
+                _ => None,
+            };
+            if let Some(text) =
+                written.and_then(|(_, text)| serde_json::from_str::<String>(text.get()).ok())
+            {
+                record_message(
+                    self.store.connection(),
+                    &MessageWritten {
+                        place: self.where_it_happened(),
+                        position,
+                        at_ms: entry_ms,
+                        author: if self.was_launched_by_an_agent {
+                            Author::Agent
+                        } else {
+                            Author::Session
+                        },
+                        kind: written.map_or("reply", |(kind, _)| kind),
+                        was_sent_while_busy: false,
+                        api_message_id: Some(message_id),
+                        text: &text,
+                    },
+                )?;
+            }
             if block.block_type.as_deref() != Some(TOOL_USE_BLOCK) {
                 continue;
             }
@@ -421,11 +577,13 @@ impl FileReading<'_> {
                 agent_id: &self.transcript_file.agent_id,
                 tool_name,
                 called_ms: entry_ms,
+                input: block.input.map(RawValue::get),
+                call_record_id: self.record_id,
                 input_json_bytes: block.input.map_or(0, |input| input.get().len()),
                 transcript_file_id: self.transcript_file_id,
                 call_byte_offset: line_byte_offset,
             })?;
-            self.record_what_a_tool_call_touched(tool_call_id, tool_name, block.input)?;
+            self.record_what_a_tool_call_touched(tool_call_id, tool_name, entry_ms, block.input)?;
             if is_a_squire_launch(tool_name) {
                 self.record_agent_launch(tool_call_id, tool_name, entry_ms, block.input)?;
             }
@@ -463,9 +621,8 @@ impl FileReading<'_> {
         let Some(called_tool) = self.store.called_tool(tool_call_id)? else {
             return Ok(());
         };
-        let call_line = File::open(&called_tool.transcript_path)
-            .ok()
-            .and_then(|mut file| transcript_line_at(&mut file, called_tool.call_byte_offset));
+        let call_line = LineUnpacker::default()
+            .line_of_a_record(self.store.connection(), called_tool.call_record_id)?;
         let launch_input = call_line
             .as_deref()
             .and_then(|line| input_of_a_tool_call(line, tool_call_id))
@@ -489,6 +646,7 @@ impl FileReading<'_> {
         &self,
         tool_call_id: &str,
         tool_name: &str,
+        called_ms: i64,
         tool_input: Option<&RawValue>,
     ) -> Result<(), String> {
         let changes_the_file_it_names = TOOLS_THAT_CHANGE_THE_FILE_THEY_NAME.contains(&tool_name);
@@ -528,6 +686,18 @@ impl FileReading<'_> {
                     program: &program_run.program,
                     subcommand: program_run.subcommand.as_deref(),
                 })?;
+            }
+            for (position, ticket_command) in
+                shell_command_reading.ticket_commands.iter().enumerate()
+            {
+                record_ticket_action(
+                    self.store.connection(),
+                    self.where_it_happened(),
+                    tool_call_id,
+                    position,
+                    called_ms,
+                    ticket_command,
+                )?;
             }
             shell_command_reading.files_touched
         };
@@ -571,7 +741,7 @@ impl FileReading<'_> {
         };
         let (Some(record_ms), Some(content)) = (
             record_ms,
-            record.message.and_then(|message| message.content),
+            record.message.as_ref().and_then(|message| message.content),
         ) else {
             return Ok(false);
         };
@@ -601,7 +771,20 @@ impl FileReading<'_> {
                     result_image_tokens: result_measure.image_tokens,
                     is_error: block.is_error.unwrap_or(false),
                     result_byte_offset: line_byte_offset,
+                    result_record_id: self.record_id,
                 })?;
+                if was_the_first_result {
+                    record_what_a_tool_changed(
+                        self.store.connection(),
+                        &ToolOutcome {
+                            place: self.where_it_happened(),
+                            tool_call_id,
+                            returned_ms: record_ms,
+                            was_an_error: block.is_error.unwrap_or(false),
+                            tool_use_result: record.tool_use_result,
+                        },
+                    )?;
+                }
                 if !was_the_first_result && !self.store.tool_call_is_known(tool_call_id)? {
                     self.outcome.tool_results_without_a_call += 1;
                 }
@@ -630,6 +813,23 @@ impl FileReading<'_> {
         let Some(record_uuid) = record.uuid.as_deref() else {
             return Ok(false);
         };
+        let origin = record
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.kind.as_deref());
+        self.record_prompt_texts(
+            &PromptMarks {
+                origin,
+                prompt_source: record.prompt_source.as_deref(),
+                entry_point: record.entrypoint.as_deref(),
+                is_meta: record.is_meta.unwrap_or(false),
+                is_compact_summary: record.is_compact_summary.unwrap_or(false),
+                was_launched_by_an_agent: self.was_launched_by_an_agent,
+            },
+            record_ms,
+            false,
+            content,
+        )?;
         self.store.insert_prompt(&PromptRow {
             record_uuid,
             session_id: &self.transcript_file.session_id,
@@ -642,6 +842,51 @@ impl FileReading<'_> {
             byte_offset: line_byte_offset,
         })?;
         Ok(true)
+    }
+
+    fn record_prompt_texts(
+        &mut self,
+        marks: &PromptMarks,
+        sent_ms: i64,
+        was_sent_while_busy: bool,
+        content: &str,
+    ) -> Result<(), String> {
+        if marks.origin == Some(ORIGIN_OF_A_PERSON)
+            && marks.entry_point == Some(ENTRY_POINT_OF_THE_TERMINAL)
+        {
+            self.session_facts.was_typed_into = true;
+        }
+        let texts: Vec<String> = if content.starts_with('[') {
+            serde_json::from_str::<Vec<ContentBlock>>(content)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|block| {
+                    block
+                        .text
+                        .and_then(|text| serde_json::from_str(text.get()).ok())
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            serde_json::from_str(content).into_iter().collect()
+        };
+        for (position, text) in texts.iter().enumerate() {
+            let (author, kind) = who_wrote_a_prompt(marks, text);
+            record_message(
+                self.store.connection(),
+                &MessageWritten {
+                    place: self.where_it_happened(),
+                    position,
+                    at_ms: sent_ms,
+                    author,
+                    kind,
+                    was_sent_while_busy,
+                    api_message_id: None,
+                    text,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn read_api_request_record(
@@ -677,6 +922,35 @@ impl FileReading<'_> {
         let (Some(at_ms), Some(record_uuid)) = (record_ms, record.uuid.as_deref()) else {
             return Ok(false);
         };
+        if let Some(attachment) = record
+            .attachment
+            .as_ref()
+            .filter(|attachment| attachment.kind.as_deref() == Some(ATTACHMENT_SENT_WHILE_BUSY))
+        {
+            if let Some(prompt) = attachment.prompt {
+                let sent_ms = attachment
+                    .timestamp
+                    .as_deref()
+                    .and_then(unix_milliseconds_from_iso_timestamp)
+                    .unwrap_or(at_ms);
+                self.record_prompt_texts(
+                    &PromptMarks {
+                        origin: attachment
+                            .origin
+                            .as_ref()
+                            .and_then(|origin| origin.kind.as_deref()),
+                        prompt_source: None,
+                        entry_point: record.entrypoint.as_deref(),
+                        is_meta: false,
+                        is_compact_summary: false,
+                        was_launched_by_an_agent: self.was_launched_by_an_agent,
+                    },
+                    sent_ms,
+                    true,
+                    prompt.get(),
+                )?;
+            }
+        }
         let rendered_json_bytes = record
             .rendered
             .unwrap_or_default()

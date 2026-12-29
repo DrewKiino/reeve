@@ -1,0 +1,69 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+
+use crate::common::kept_lines::LineUnpacker;
+use crate::common::secrets::without_secrets;
+use crate::common::store::Store;
+
+const LINE_END: u8 = b'\n';
+
+#[derive(Default)]
+pub struct KeptLinesCheck {
+    pub transcripts_compared: u64,
+    pub transcripts_no_longer_on_disk: u64,
+    pub lines_the_same: u64,
+    pub lines_with_a_secret_removed: u64,
+    pub lines_that_differ: u64,
+    pub first_differences: Vec<String>,
+}
+
+pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
+    const DIFFERENCES_NAMED: usize = 10;
+    let mut check = KeptLinesCheck::default();
+    let line_unpacker = LineUnpacker::default();
+    let bytes_read = store.bytes_read_by_path()?;
+    for (transcript_file_id, transcript_file) in store.kept_transcript_files()? {
+        let path = transcript_file.path.display().to_string();
+        let Ok(file) = File::open(&transcript_file.path) else {
+            check.transcripts_no_longer_on_disk += 1;
+            continue;
+        };
+        check.transcripts_compared += 1;
+        let kept = store.records_by_byte_offset(transcript_file_id)?;
+        let mut lines_met = 0;
+        let mut byte_offset = 0_u64;
+        let mut reader = BufReader::new(file.take(bytes_read.get(&path).copied().unwrap_or(0)));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let line_bytes = reader
+                .read_until(LINE_END, &mut line)
+                .map_err(|error| format!("{path} cannot be read: {error}"))?;
+            if line.pop() != Some(LINE_END) {
+                break;
+            }
+            let expected = without_secrets(&line);
+            let rebuilt = match kept.get(&byte_offset) {
+                Some(record_id) => {
+                    line_unpacker.line_of_a_record(store.connection(), *record_id)?
+                }
+                None => None,
+            };
+            if rebuilt.as_deref() == Some(expected.as_ref()) {
+                check.lines_the_same += 1;
+                check.lines_with_a_secret_removed += u64::from(expected.as_ref() != line);
+            } else {
+                check.lines_that_differ += 1;
+                if check.first_differences.len() < DIFFERENCES_NAMED {
+                    check
+                        .first_differences
+                        .push(format!("{path} at byte {byte_offset}"));
+                }
+            }
+            lines_met += 1;
+            byte_offset += line_bytes as u64;
+        }
+        check.lines_that_differ += (kept.len() as u64).saturating_sub(lines_met);
+    }
+    Ok(check)
+}

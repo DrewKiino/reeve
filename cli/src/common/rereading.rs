@@ -1,17 +1,14 @@
 use std::collections::HashMap;
-use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use rusqlite::{params, Connection};
 
+use crate::common::kept_lines::LineUnpacker;
 use crate::common::store::Store;
 use crate::common::transcript_records::{
     AssistantRecord, ContentBlock, TextPart, UserRecord, WrittenInput,
 };
 
-const LINE_END: u8 = b'\n';
-const TRANSCRIPT_LINE_BUFFER_BYTES: usize = 1 << 16;
 const TOOL_RESULT_PIECE: &str = "tool result";
 const TOOL_INPUT_PIECE: &str = "tool input";
 const TOOLS_WHOSE_INPUT_IS_FILE_TEXT: [&str; 3] = ["Edit", "Write", "MultiEdit"];
@@ -42,8 +39,7 @@ struct TextEntering {
     is_a_tool_result: bool,
     tool_call_id: String,
     reader: Reader,
-    transcript_path: String,
-    line_byte_offset: u64,
+    record_id: i64,
 }
 
 #[derive(Default)]
@@ -93,46 +89,16 @@ struct ResultReread {
     passage_bytes_seen: [u64; PLACES_SEEN],
 }
 
-#[derive(Default)]
-struct TranscriptLines {
-    open_files: HashMap<String, File>,
-}
-
-impl TranscriptLines {
-    fn line_at(&mut self, transcript_path: &str, line_byte_offset: u64) -> Option<Vec<u8>> {
-        if !self.open_files.contains_key(transcript_path) {
-            self.open_files.insert(
-                transcript_path.to_owned(),
-                File::open(transcript_path).ok()?,
-            );
-        }
-        let file = self.open_files.get_mut(transcript_path)?;
-        transcript_line_at(file, line_byte_offset)
-    }
-}
-
-pub fn transcript_line_at(file: &mut File, line_byte_offset: u64) -> Option<Vec<u8>> {
-    file.seek(SeekFrom::Start(line_byte_offset)).ok()?;
-    let mut line = Vec::new();
-    BufReader::with_capacity(TRANSCRIPT_LINE_BUFFER_BYTES, file)
-        .read_until(LINE_END, &mut line)
-        .ok()?;
-    Some(line)
-}
-
 pub fn measure_rereading(store: &Store, session_id: &str) -> Result<(), String> {
     let connection = store.connection();
     let texts_entering = texts_entering_in_order(connection, session_id)?;
-    let mut transcript_lines = TranscriptLines::default();
+    let kept_lines = LineUnpacker::default();
     let mut lines_seen = SeenText::default();
     let mut passages_seen = SeenText::default();
     let mut rereads: Vec<(String, ResultReread)> = Vec::new();
     for text_entering in texts_entering {
-        let Some(text) = transcript_lines
-            .line_at(
-                &text_entering.transcript_path,
-                text_entering.line_byte_offset,
-            )
+        let Some(text) = kept_lines
+            .line_of_a_record(connection, text_entering.record_id)?
             .and_then(|line| text_that_entered(&line, &text_entering))
         else {
             continue;
@@ -185,10 +151,9 @@ fn texts_entering_in_order(
         .prepare_cached(
             "SELECT context_piece.tool_call_id, context_piece.agent_id, context_piece.context_number,
                     context_piece.kind, tool_call.tool_name, tool_call.called_ms, tool_call.returned_ms,
-                    tool_call.call_byte_offset, tool_call.result_byte_offset, transcript_file.path
+                    tool_call.call_record_id, tool_call.result_record_id
              FROM context_piece
              JOIN tool_call ON tool_call.tool_call_id = context_piece.tool_call_id
-             JOIN transcript_file ON transcript_file.transcript_file_id = tool_call.transcript_file_id
              WHERE context_piece.session_id = ?1 AND context_piece.kind IN (?2, ?3)",
         )
         .map_err(describe_failure)?;
@@ -207,16 +172,16 @@ fn texts_entering_in_order(
         }
         let called_ms: i64 = row.get(5).map_err(describe_failure)?;
         let returned_ms: Option<i64> = row.get(6).map_err(describe_failure)?;
-        let call_byte_offset: i64 = row.get(7).map_err(describe_failure)?;
-        let result_byte_offset: Option<i64> = row.get(8).map_err(describe_failure)?;
-        let (at_ms, line_byte_offset) = if is_a_tool_result {
-            let (Some(returned_ms), Some(result_byte_offset)) = (returned_ms, result_byte_offset)
+        let call_record_id: i64 = row.get(7).map_err(describe_failure)?;
+        let result_record_id: Option<i64> = row.get(8).map_err(describe_failure)?;
+        let (at_ms, record_id) = if is_a_tool_result {
+            let (Some(returned_ms), Some(result_record_id)) = (returned_ms, result_record_id)
             else {
                 continue;
             };
-            (returned_ms, result_byte_offset)
+            (returned_ms, result_record_id)
         } else {
-            (called_ms, call_byte_offset)
+            (called_ms, call_record_id)
         };
         let next_agent_number = agent_numbers.len() as u32;
         let agent_number = *agent_numbers.entry(agent_id).or_insert(next_agent_number);
@@ -229,8 +194,7 @@ fn texts_entering_in_order(
                 agent_number,
                 context_number: context_number.unsigned_abs() as u32,
             },
-            transcript_path: row.get(9).map_err(describe_failure)?,
-            line_byte_offset: line_byte_offset.unsigned_abs(),
+            record_id,
         });
     }
     texts_entering.sort_by(|first, second| {
