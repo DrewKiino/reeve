@@ -28,8 +28,18 @@ pub struct UserRecord<'line> {
     pub uuid: Option<String>,
     pub is_meta: Option<bool>,
     pub is_compact_summary: Option<bool>,
+    pub origin: Option<PromptOrigin>,
+    pub prompt_source: Option<String>,
+    pub entrypoint: Option<String>,
+    #[serde(borrow)]
+    pub tool_use_result: Option<&'line RawValue>,
     #[serde(borrow)]
     pub message: Option<Message<'line>>,
+}
+
+#[derive(Deserialize)]
+pub struct PromptOrigin {
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -116,16 +126,22 @@ pub struct EditWritten {
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRecord<'line> {
     pub uuid: Option<String>,
-    pub attachment: Option<AttachmentKind>,
+    #[serde(borrow)]
+    pub attachment: Option<AttachmentKind<'line>>,
+    pub entrypoint: Option<String>,
     pub rendered_role: Option<String>,
     #[serde(borrow)]
     pub rendered: Option<Vec<RenderedPart<'line>>>,
 }
 
 #[derive(Deserialize)]
-pub struct AttachmentKind {
+pub struct AttachmentKind<'line> {
     #[serde(rename = "type")]
     pub kind: Option<String>,
+    #[serde(borrow)]
+    pub prompt: Option<&'line RawValue>,
+    pub origin: Option<PromptOrigin>,
+    pub timestamp: Option<String>,
 }
 
 #[derive(Deserialize)]

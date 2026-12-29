@@ -1,19 +1,160 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
-const STORE_SCHEMA_VERSION: i64 = 5;
+use crate::common::transcript_files::TranscriptFile;
+use crate::sys::keep_to_the_owner;
 
-const SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES: i64 = 4;
+const STORE_SCHEMA_VERSION: i64 = 6;
 
-const TOOL_RESULT_MEASURES_ADDED_IN_PLACE: &str = "
-BEGIN IMMEDIATE;
-ALTER TABLE tool_call ADD COLUMN result_text_bytes INTEGER;
-ALTER TABLE tool_call ADD COLUMN result_image_count INTEGER;
-ALTER TABLE tool_call ADD COLUMN result_image_tokens INTEGER;
-PRAGMA user_version = 5;
-COMMIT;
+const FIRST_SCHEMA_VERSION_THAT_KEEPS_EVERY_LINE: i64 = 6;
+
+const MOST_MS_TO_WAIT_FOR_ANOTHER_WRITER: u64 = 30_000;
+
+const WRITER_CACHE_KILOBYTES: i64 = 128 * 1024;
+
+const TABLES_THAT_CANNOT_BE_READ_AGAIN: [&str; 5] = [
+    "squire_run",
+    "charkol_run_file",
+    "charkol_task_turn",
+    "charkol_task_finish",
+    "charkol_task_change",
+];
+
+const TABLES_KEPT_WHEN_THE_REST_IS_MADE_AGAIN: [&str; 6] = [
+    "claude_folder",
+    "transcript_file",
+    "line_dictionary",
+    "line_part",
+    "record",
+    "transcript_line",
+];
+
+const KEPT_LINES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS claude_folder (
+    claude_folder_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    transcripts_folder TEXT NOT NULL UNIQUE,
+    is_watched INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS transcript_file (
+    transcript_file_id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    claude_folder_id INTEGER,
+    project_folder TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    is_main_thread INTEGER NOT NULL,
+    bytes_read INTEGER NOT NULL DEFAULT 0,
+    lines_read INTEGER NOT NULL DEFAULT 0,
+    unparseable_lines INTEGER NOT NULL DEFAULT 0,
+    harness_version TEXT
+);
+CREATE INDEX IF NOT EXISTS transcript_file_by_agent ON transcript_file (agent_id);
+CREATE TABLE IF NOT EXISTS line_dictionary (
+    dictionary_id INTEGER PRIMARY KEY,
+    piece_kind TEXT NOT NULL,
+    dictionary BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS line_part (
+    part_id INTEGER PRIMARY KEY,
+    digest BLOB NOT NULL UNIQUE,
+    packed BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS record (
+    record_id INTEGER PRIMARY KEY,
+    digest BLOB NOT NULL UNIQUE,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    record_type TEXT,
+    at_ms INTEGER,
+    packed_skeleton BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transcript_line (
+    transcript_file_id INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    record_id INTEGER NOT NULL,
+    PRIMARY KEY (transcript_file_id, byte_offset)
+) WITHOUT ROWID;
+";
+
+const CONVERSATION_SCHEMA: &str = "
+CREATE TABLE message (
+    message_row_id INTEGER PRIMARY KEY,
+    record_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    was_sent_while_busy INTEGER NOT NULL,
+    api_message_id TEXT,
+    text TEXT NOT NULL
+);
+CREATE INDEX message_by_agent ON message (agent_id, at_ms);
+CREATE INDEX message_by_session ON message (session_id, at_ms);
+CREATE INDEX message_by_author ON message (author, at_ms);
+CREATE VIRTUAL TABLE message_search USING fts5 (text, content = 'message', content_rowid = 'message_row_id');
+CREATE TABLE file_change (
+    tool_call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    lines_added INTEGER NOT NULL,
+    lines_removed INTEGER NOT NULL,
+    hunks TEXT,
+    PRIMARY KEY (tool_call_id, position)
+);
+CREATE INDEX file_change_by_agent ON file_change (agent_id, at_ms);
+CREATE INDEX file_change_by_path ON file_change (path, at_ms);
+CREATE TABLE git_action (
+    tool_call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    branch TEXT,
+    reference TEXT,
+    commit_sha TEXT,
+    pull_request INTEGER,
+    url TEXT,
+    PRIMARY KEY (tool_call_id, position)
+);
+CREATE INDEX git_action_by_agent ON git_action (agent_id, at_ms);
+CREATE TABLE ticket_action (
+    tool_call_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    repository TEXT,
+    ticket_number INTEGER,
+    PRIMARY KEY (tool_call_id, position)
+);
+CREATE INDEX ticket_action_by_ticket ON ticket_action (ticket_number, at_ms);
+CREATE INDEX ticket_action_by_agent ON ticket_action (agent_id, at_ms);
+CREATE TABLE agent_run (
+    agent_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    launched_by TEXT,
+    main_session TEXT NOT NULL,
+    was_launched INTEGER NOT NULL,
+    kind TEXT,
+    title TEXT,
+    folders TEXT,
+    first_ms INTEGER,
+    last_ms INTEGER,
+    active_minutes INTEGER
+);
+CREATE INDEX agent_run_by_main_session ON agent_run (main_session);
 ";
 
 const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
@@ -92,16 +233,6 @@ JOIN tool_call ON tool_call.message_id = charkol_task_request.message_id;
 ";
 
 const STORE_SCHEMA: &str = "
-CREATE TABLE transcript_file (
-    transcript_file_id INTEGER PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
-    session_id TEXT NOT NULL,
-    agent_id TEXT NOT NULL,
-    bytes_read INTEGER NOT NULL DEFAULT 0,
-    lines_read INTEGER NOT NULL DEFAULT 0,
-    unparseable_lines INTEGER NOT NULL DEFAULT 0,
-    harness_version TEXT
-);
 CREATE TABLE session (
     session_id TEXT PRIMARY KEY,
     project_folder TEXT NOT NULL,
@@ -113,7 +244,8 @@ CREATE TABLE session (
     harness_cost_usd REAL,
     harness_total_duration_ms INTEGER,
     harness_model_duration_ms INTEGER,
-    harness_tool_duration_ms INTEGER
+    harness_tool_duration_ms INTEGER,
+    was_typed_into INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE agent (
     agent_id TEXT PRIMARY KEY,
@@ -124,7 +256,9 @@ CREATE TABLE agent (
     requested_model TEXT,
     effort TEXT,
     spawn_depth INTEGER,
-    started_by_tool_call_id TEXT
+    started_by_tool_call_id TEXT,
+    first_record_ms INTEGER,
+    last_record_ms INTEGER
 );
 CREATE TABLE request_attempt (
     request_ref TEXT PRIMARY KEY,
@@ -163,6 +297,9 @@ CREATE TABLE tool_call (
     tool_name TEXT NOT NULL,
     called_ms INTEGER NOT NULL,
     returned_ms INTEGER,
+    input TEXT,
+    call_record_id INTEGER NOT NULL,
+    result_record_id INTEGER,
     input_json_bytes INTEGER NOT NULL,
     result_json_bytes INTEGER,
     result_text_bytes INTEGER,
@@ -298,7 +435,13 @@ CREATE INDEX result_reread_by_session ON result_reread (session_id);
 CREATE INDEX context_piece_by_tool_call ON context_piece (tool_call_id);
 ";
 
-const COUNTED_TABLES: [&str; 19] = [
+const COUNTED_TABLES: [&str; 25] = [
+    "record",
+    "message",
+    "file_change",
+    "git_action",
+    "ticket_action",
+    "agent_run",
     "transcript_file",
     "session",
     "agent",
@@ -326,7 +469,8 @@ pub struct Store {
 
 pub struct OpenedStore {
     pub store: Store,
-    pub was_emptied_for_a_new_schema: bool,
+    pub must_make_its_tables_again: bool,
+    pub older_store_set_aside: Option<PathBuf>,
 }
 
 pub struct TranscriptFileCheckpoint {
@@ -383,6 +527,8 @@ pub struct ToolCallRow<'row> {
     pub agent_id: &'row str,
     pub tool_name: &'row str,
     pub called_ms: i64,
+    pub input: Option<&'row str>,
+    pub call_record_id: i64,
     pub input_json_bytes: usize,
     pub transcript_file_id: i64,
     pub call_byte_offset: u64,
@@ -414,6 +560,7 @@ pub struct ToolResultRow<'row> {
     pub result_image_tokens: Option<i64>,
     pub is_error: bool,
     pub result_byte_offset: u64,
+    pub result_record_id: i64,
 }
 
 pub struct CalledTool {
@@ -421,8 +568,7 @@ pub struct CalledTool {
     pub session_id: String,
     pub agent_id: String,
     pub called_ms: i64,
-    pub transcript_path: String,
-    pub call_byte_offset: u64,
+    pub call_record_id: i64,
 }
 
 pub struct AgentLaunchRow<'row> {
@@ -534,6 +680,7 @@ pub struct SessionFacts {
     pub harness_total_duration_ms: Option<i64>,
     pub harness_model_duration_ms: Option<i64>,
     pub harness_tool_duration_ms: Option<i64>,
+    pub was_typed_into: bool,
 }
 
 pub struct TranscriptFileProgress<'row> {
@@ -565,72 +712,157 @@ impl Store {
                 format!("{} cannot be created: {error}", store_folder.display())
             })?;
         }
-        let connection = Self::connect(store_path)?;
-        let mut schema_version = Self::schema_version(&connection)?;
-        if schema_version == SCHEMA_VERSION_THAT_GAINS_THE_TOOL_RESULT_MEASURES {
-            if let Err(failure) = connection.execute_batch(TOOL_RESULT_MEASURES_ADDED_IN_PLACE) {
-                let _ = connection.execute_batch("ROLLBACK");
-                return Err(format!(
-                    "the store failed while adding the tool result measures to its tool calls: {failure}"
-                ));
-            }
-            schema_version = Self::schema_version(&connection)?;
-        }
+        let mut connection = Self::connect(store_path)?;
+        let schema_version = Self::schema_version(&connection)?;
         if schema_version > STORE_SCHEMA_VERSION {
             return Err(format!(
                 "{} holds store layout {schema_version}, newer than this reeve's {STORE_SCHEMA_VERSION}, so it is left as it is; open it with a newer reeve or name another store",
                 store_path.display()
             ));
         }
-        if schema_version == STORE_SCHEMA_VERSION {
-            connection
-                .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)
-                .or_say("adding its newer tables")?;
-            return Ok(OpenedStore {
-                store: Store { connection },
-                was_emptied_for_a_new_schema: false,
-            });
+        let mut older_store_set_aside = None;
+        if (1..FIRST_SCHEMA_VERSION_THAT_KEEPS_EVERY_LINE).contains(&schema_version) {
+            let set_aside = Self::set_aside(connection, store_path, schema_version)?;
+            connection = Self::connect(store_path)?;
+            older_store_set_aside = Some(set_aside);
         }
-        let held_an_older_schema = schema_version != 0;
-        let connection = if held_an_older_schema {
-            drop(connection);
-            Self::delete(store_path)?;
-            Self::connect(store_path)?
-        } else {
-            connection
-        };
-        connection
-            .execute_batch(STORE_SCHEMA)
-            .and_then(|()| connection.execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION))
-            .or_say("creating its tables")?;
-        connection
-            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
-            .or_say("recording its schema version")?;
+        let store = Store { connection };
+        let must_make_its_tables_again = older_store_set_aside.is_none()
+            && schema_version != 0
+            && schema_version < STORE_SCHEMA_VERSION;
+        if Self::schema_version(&store.connection)? == 0 {
+            store.begin()?;
+            let created = store
+                .connection
+                .execute_batch(KEPT_LINES_SCHEMA)
+                .and_then(|()| store.create_the_tables_made_from_lines())
+                .or_say("creating its tables");
+            if let Err(failure) = created {
+                store.roll_back();
+                return Err(failure);
+            }
+            store.commit()?;
+        }
+        if let Some(older_store) = &older_store_set_aside {
+            store.copy_what_cannot_be_read_again(older_store)?;
+        }
         Ok(OpenedStore {
-            store: Store { connection },
-            was_emptied_for_a_new_schema: held_an_older_schema,
+            store,
+            must_make_its_tables_again,
+            older_store_set_aside,
         })
     }
 
-    pub fn delete(store_path: &Path) -> Result<(), String> {
-        for suffix in ["", "-wal", "-shm"] {
-            let mut file_name = store_path.as_os_str().to_owned();
-            file_name.push(suffix);
-            let file_path = Path::new(&file_name);
-            if file_path.exists() {
-                fs::remove_file(file_path).map_err(|error| {
-                    format!("{} cannot be deleted: {error}", file_path.display())
-                })?;
+    fn create_the_tables_made_from_lines(&self) -> rusqlite::Result<()> {
+        self.connection.execute_batch(STORE_SCHEMA)?;
+        self.connection.execute_batch(CONVERSATION_SCHEMA)?;
+        self.connection
+            .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)?;
+        self.connection
+            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+    }
+
+    fn set_aside(
+        connection: Connection,
+        store_path: &Path,
+        schema_version: i64,
+    ) -> Result<PathBuf, String> {
+        connection
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .or_say("setting an older store aside")?;
+        drop(connection);
+        let mut name = store_path.as_os_str().to_owned();
+        name.push(format!(".layout-{schema_version}"));
+        let set_aside = PathBuf::from(name);
+        if set_aside.exists() {
+            return Err(format!(
+                "{} holds an older layout and {} already exists, so nothing was moved",
+                store_path.display(),
+                set_aside.display()
+            ));
+        }
+        fs::rename(store_path, &set_aside)
+            .map_err(|error| format!("{} cannot be set aside: {error}", store_path.display()))?;
+        Ok(set_aside)
+    }
+
+    fn copy_what_cannot_be_read_again(&self, older_store: &Path) -> Result<(), String> {
+        self.connection
+            .execute(
+                "ATTACH DATABASE ?1 AS older",
+                params![older_store.display().to_string()],
+            )
+            .or_say("opening the older store")?;
+        for table in TABLES_THAT_CANNOT_BE_READ_AGAIN {
+            let older_store_has_it: bool = self
+                .connection
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM older.sqlite_master WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .or_say("reading the older store")?;
+            if older_store_has_it {
+                self.connection
+                    .execute_batch(&format!(
+                        "INSERT OR IGNORE INTO main.{table} SELECT * FROM older.{table}"
+                    ))
+                    .or_say("copying from the older store")?;
             }
         }
-        Ok(())
+        self.connection
+            .execute_batch("DETACH DATABASE older")
+            .or_say("closing the older store")
+    }
+
+    pub fn clear_the_tables_made_from_lines(&self) -> Result<(), String> {
+        let made_from_lines: Vec<String> = self
+            .connection
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'message_search_%'
+                 ORDER BY name = 'message_search' DESC",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()
+            })
+            .or_say("listing its tables")?
+            .into_iter()
+            .filter(|table| {
+                !TABLES_KEPT_WHEN_THE_REST_IS_MADE_AGAIN.contains(&table.as_str())
+                    && !TABLES_THAT_CANNOT_BE_READ_AGAIN.contains(&table.as_str())
+            })
+            .collect();
+        self.connection
+            .execute_batch("DROP VIEW IF EXISTS charkol_task_tool_call; DROP VIEW IF EXISTS charkol_task_request;")
+            .or_say("clearing its views")?;
+        for table in made_from_lines {
+            self.connection
+                .execute_batch(&format!("DROP TABLE {table}"))
+                .or_say("clearing a table")?;
+        }
+        self.create_the_tables_made_from_lines()
+            .or_say("creating its tables again")
     }
 
     fn connect(store_path: &Path) -> Result<Connection, String> {
+        keep_to_the_owner(store_path).map_err(|error| {
+            format!(
+                "{} cannot be kept to its owner: {error}",
+                store_path.display()
+            )
+        })?;
         let connection = Connection::open(store_path)
             .map_err(|error| format!("{} cannot be opened: {error}", store_path.display()))?;
         connection
-            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .busy_timeout(Duration::from_millis(MOST_MS_TO_WAIT_FOR_ANOTHER_WRITER))
+            .and_then(|()| {
+                connection.execute_batch(&format!(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{WRITER_CACHE_KILOBYTES};"
+                ))
+            })
             .or_say("setting its journal mode")?;
         Ok(connection)
     }
@@ -660,12 +892,25 @@ impl Store {
     pub fn transcript_file_checkpoint(
         &self,
         path: &str,
-        session_id: &str,
-        agent_id: &str,
+        transcript_file: &TranscriptFile,
+        claude_folder_id: Option<i64>,
     ) -> Result<TranscriptFileCheckpoint, String> {
         self.connection
-            .prepare_cached("INSERT INTO transcript_file (path, session_id, agent_id) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO NOTHING")
-            .and_then(|mut statement| statement.execute(params![path, session_id, agent_id]))
+            .prepare_cached(
+                "INSERT INTO transcript_file (path, claude_folder_id, project_folder, session_id, agent_id, is_main_thread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(path) DO UPDATE SET claude_folder_id = excluded.claude_folder_id",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    path,
+                    claude_folder_id,
+                    transcript_file.project_folder,
+                    transcript_file.session_id,
+                    transcript_file.agent_id,
+                    transcript_file.is_main_thread
+                ])
+            })
             .or_say("registering a transcript file")?;
         self.connection
             .prepare_cached(
@@ -696,7 +941,69 @@ impl Store {
                 params![transcript_file_id],
             )
             .or_say("clearing a transcript file's record counts")?;
+        self.connection
+            .execute(
+                "DELETE FROM transcript_line WHERE transcript_file_id = ?1",
+                params![transcript_file_id],
+            )
+            .or_say("clearing which lines a transcript file held")?;
         Ok(())
+    }
+
+    pub fn bytes_read_by_path(&self) -> Result<HashMap<String, u64>, String> {
+        self.connection
+            .prepare_cached("SELECT path, bytes_read FROM transcript_file")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get::<_, i64>(1)?.unsigned_abs()))
+                    })?
+                    .collect()
+            })
+            .or_say("reading how far each transcript was read")
+    }
+
+    pub fn records_by_byte_offset(
+        &self,
+        transcript_file_id: i64,
+    ) -> Result<HashMap<u64, i64>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT byte_offset, record_id FROM transcript_line WHERE transcript_file_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![transcript_file_id], |row| {
+                        Ok((row.get::<_, i64>(0)?.unsigned_abs(), row.get(1)?))
+                    })?
+                    .collect()
+            })
+            .or_say("listing a transcript's lines")
+    }
+
+    pub fn kept_transcript_files(&self) -> Result<Vec<(i64, TranscriptFile)>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT transcript_file_id, path, project_folder, session_id, agent_id, is_main_thread
+                 FROM transcript_file ORDER BY transcript_file_id",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            TranscriptFile {
+                                path: PathBuf::from(row.get::<_, String>(1)?),
+                                project_folder: row.get(2)?,
+                                session_id: row.get(3)?,
+                                agent_id: row.get(4)?,
+                                is_main_thread: row.get(5)?,
+                            },
+                        ))
+                    })?
+                    .collect()
+            })
+            .or_say("listing the transcripts it keeps")
     }
 
     pub fn advance_transcript_file(&self, progress: &TranscriptFileProgress) -> Result<(), String> {
@@ -760,8 +1067,20 @@ impl Store {
     pub fn apply_session_facts(
         &self,
         session_id: &str,
+        agent_id: &str,
         facts: &SessionFacts,
     ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "UPDATE agent SET
+                 first_record_ms = CASE WHEN ?2 IS NOT NULL AND (first_record_ms IS NULL OR ?2 < first_record_ms) THEN ?2 ELSE first_record_ms END,
+                 last_record_ms = CASE WHEN ?3 IS NOT NULL AND (last_record_ms IS NULL OR ?3 > last_record_ms) THEN ?3 ELSE last_record_ms END
+                 WHERE agent_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![agent_id, facts.first_record_ms, facts.last_record_ms])
+            })
+            .or_say("recording when an agent worked")?;
         self.connection
             .prepare_cached(
                 "UPDATE session SET
@@ -773,7 +1092,8 @@ impl Store {
                  harness_cost_usd = COALESCE(?7, harness_cost_usd),
                  harness_total_duration_ms = COALESCE(?8, harness_total_duration_ms),
                  harness_model_duration_ms = COALESCE(?9, harness_model_duration_ms),
-                 harness_tool_duration_ms = COALESCE(?10, harness_tool_duration_ms)
+                 harness_tool_duration_ms = COALESCE(?10, harness_tool_duration_ms),
+                 was_typed_into = MAX(was_typed_into, ?11)
                  WHERE session_id = ?1",
             )
             .and_then(|mut statement| {
@@ -787,7 +1107,8 @@ impl Store {
                     facts.harness_cost_usd,
                     facts.harness_total_duration_ms,
                     facts.harness_model_duration_ms,
-                    facts.harness_tool_duration_ms
+                    facts.harness_tool_duration_ms,
+                    facts.was_typed_into
                 ])
             })
             .or_say("recording what a transcript says about its session")?;
@@ -910,8 +1231,8 @@ impl Store {
         self.connection
             .prepare_cached(
                 "INSERT INTO tool_call (tool_call_id, message_id, session_id, agent_id, tool_name, called_ms,
-                 input_json_bytes, transcript_file_id, call_byte_offset)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(tool_call_id) DO NOTHING",
+                 input_json_bytes, transcript_file_id, call_byte_offset, input, call_record_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(tool_call_id) DO NOTHING",
             )
             .and_then(|mut statement| {
                 statement.execute(params![
@@ -923,7 +1244,9 @@ impl Store {
                     tool_call.called_ms,
                     sqlite_integer(tool_call.input_json_bytes),
                     tool_call.transcript_file_id,
-                    sqlite_integer(tool_call.call_byte_offset)
+                    sqlite_integer(tool_call.call_byte_offset),
+                    tool_call.input,
+                    tool_call.call_record_id
                 ])
             })
             .or_say("recording a tool call")?;
@@ -974,7 +1297,8 @@ impl Store {
             .connection
             .prepare_cached(
                 "UPDATE tool_call SET returned_ms = ?2, result_json_bytes = ?3, is_error = ?4, result_byte_offset = ?5,
-                 result_text_bytes = ?6, result_image_count = ?7, result_image_tokens = ?8
+                 result_text_bytes = ?6, result_image_count = ?7, result_image_tokens = ?8,
+                 result_record_id = ?9
                  WHERE tool_call_id = ?1 AND returned_ms IS NULL",
             )
             .and_then(|mut statement| {
@@ -986,7 +1310,8 @@ impl Store {
                     sqlite_integer(tool_result.result_byte_offset),
                     sqlite_integer(tool_result.result_text_bytes),
                     sqlite_integer(tool_result.result_image_count),
-                    tool_result.result_image_tokens
+                    tool_result.result_image_tokens,
+                    tool_result.result_record_id
                 ])
             })
             .or_say("recording a tool result")?;
@@ -1023,6 +1348,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn is_known_as_launched(&self, agent_id: &str) -> Result<bool, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM agent_run WHERE agent_id = ?1 AND was_launched = 1)",
+            )
+            .and_then(|mut statement| statement.query_row(params![agent_id], |row| row.get(0)))
+            .or_say("looking up an agent run")
+    }
+
     pub fn launch_is_known(&self, tool_call_id: &str) -> Result<bool, String> {
         self.connection
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM agent_launch WHERE tool_call_id = ?1)")
@@ -1034,9 +1368,8 @@ impl Store {
         self.connection
             .prepare_cached(
                 "SELECT tool_call.tool_name, tool_call.session_id, tool_call.agent_id, tool_call.called_ms,
-                        transcript_file.path, tool_call.call_byte_offset
+                        tool_call.call_record_id
                  FROM tool_call
-                 JOIN transcript_file ON transcript_file.transcript_file_id = tool_call.transcript_file_id
                  WHERE tool_call.tool_call_id = ?1",
             )
             .and_then(|mut statement| {
@@ -1047,8 +1380,7 @@ impl Store {
                             session_id: row.get(1)?,
                             agent_id: row.get(2)?,
                             called_ms: row.get(3)?,
-                            transcript_path: row.get(4)?,
-                            call_byte_offset: row.get::<_, i64>(5)? as u64,
+                            call_record_id: row.get(4)?,
                         })
                     })
                     .optional()
@@ -1238,27 +1570,6 @@ impl Store {
             })
             .map(|rows_added| rows_added as u64)
             .or_say("recording a Charkol task revert or reapply")
-    }
-
-    pub fn holds_charkol_split_records(store_path: &Path) -> Result<bool, String> {
-        if !store_path.exists() {
-            return Ok(false);
-        }
-        let connection = Connection::open_with_flags(store_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|error| format!("{} cannot be opened: {error}", store_path.display()))?;
-        let has_the_table: bool = connection
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'charkol_task_turn')",
-                [],
-                |row| row.get(0),
-            )
-            .or_say("looking for its Charkol split records")?;
-        if !has_the_table {
-            return Ok(false);
-        }
-        connection
-            .query_row("SELECT EXISTS (SELECT 1 FROM charkol_task_turn)", [], |row| row.get(0))
-            .or_say("counting its Charkol split records")
     }
 
     pub fn first_launches_without_their_agent(&self) -> Result<Vec<UnlinkedLaunch>, String> {

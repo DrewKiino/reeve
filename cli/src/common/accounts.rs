@@ -4,6 +4,7 @@ use rusqlite::types::Value as SqliteValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
 use serde_json::{json, Map, Number, Value};
 
+use crate::common::kept_lines::LineUnpacker;
 use crate::common::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
 use crate::common::transcript_text::what_a_tool_call_did;
 
@@ -327,6 +328,33 @@ impl Accounts {
             .map_err(describe_failure)
     }
 
+    fn say_what_the_tool_call_did(
+        &self,
+        kept_lines: &LineUnpacker,
+        costly_tool_call: &mut Value,
+    ) -> Result<(), String> {
+        let Some(fields) = costly_tool_call.as_object_mut() else {
+            return Ok(());
+        };
+        let call_record_id = fields.remove("call_record_id").and_then(|id| id.as_i64());
+        let call_line = match call_record_id {
+            Some(call_record_id) => {
+                kept_lines.line_of_a_record(&self.connection, call_record_id)?
+            }
+            None => None,
+        };
+        let what_it_did = fields
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .zip(call_line)
+            .and_then(|(tool_call_id, call_line)| what_a_tool_call_did(&call_line, tool_call_id));
+        fields.insert(
+            "what_it_did".to_owned(),
+            what_it_did.map_or(Value::Null, Value::String),
+        );
+        Ok(())
+    }
+
     pub fn list_price_usd_of_a_session(&self, session_id: &str) -> Result<Option<f64>, String> {
         self.connection
             .query_row(
@@ -608,19 +636,18 @@ impl Accounts {
                     SUM(context_piece.entered_tokens) AS entered_tokens,
                     MAX(context_piece.requests_carried) AS requests_carried,
                     tool_call.called_ms,
-                    transcript_file.path AS transcript_path,
-                    tool_call.call_byte_offset
+                    tool_call.call_record_id
              FROM context_piece
              JOIN agent USING (agent_id)
              JOIN tool_call USING (tool_call_id)
-             JOIN transcript_file ON transcript_file.transcript_file_id = tool_call.transcript_file_id
              WHERE context_piece.session_id = ?1 AND context_piece.tool_call_id IS NOT NULL
              GROUP BY context_piece.tool_call_id
              ORDER BY tokens DESC LIMIT 25",
             params![session_id],
         )?;
+        let kept_lines = LineUnpacker::default();
         for costly_tool_call in &mut costliest_tool_calls {
-            say_what_the_tool_call_did(costly_tool_call);
+            self.say_what_the_tool_call_did(&kept_lines, costly_tool_call)?;
         }
         let attribution_check = self.one_row(
             "SELECT COUNT(*) AS agents, SUM(contexts) AS contexts,
@@ -790,28 +817,6 @@ fn row_as_object(column_names: &[String], row: &Row) -> rusqlite::Result<Value> 
         object.insert(column_name.clone(), json_value(row.get(column_position)?));
     }
     Ok(Value::Object(object))
-}
-
-fn say_what_the_tool_call_did(costly_tool_call: &mut Value) {
-    let Some(fields) = costly_tool_call.as_object_mut() else {
-        return;
-    };
-    let transcript_path = fields.remove("transcript_path");
-    let call_byte_offset = fields.remove("call_byte_offset");
-    let what_it_did = match (
-        transcript_path.as_ref().and_then(Value::as_str),
-        call_byte_offset.as_ref().and_then(Value::as_u64),
-        fields.get("tool_call_id").and_then(Value::as_str),
-    ) {
-        (Some(transcript_path), Some(call_byte_offset), Some(tool_call_id)) => {
-            what_a_tool_call_did(Path::new(transcript_path), call_byte_offset, tool_call_id)
-        }
-        _ => None,
-    };
-    fields.insert(
-        "what_it_did".to_owned(),
-        what_it_did.map_or(Value::Null, Value::String),
-    );
 }
 
 fn job_of_an_agent_kind(kind_column: &str) -> String {

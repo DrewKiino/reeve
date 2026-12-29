@@ -16,6 +16,8 @@ const SUBSTITUTION_PLACEHOLDER_REST: &[u8] = b"(...)";
 const HOME_DIRECTORY_VARIABLE: &str = "HOME";
 const HOME_DIRECTORY_SHORTHAND: &str = "~";
 const PROGRAM_THAT_CHANGES_DIRECTORY: &str = "cd";
+const PROGRAM_THAT_CHANGES_TICKETS: &str = "gh";
+const FLAGS_THAT_NAME_A_REPOSITORY: [&str; 2] = ["-R", "--repo"];
 const DEVICE_FOLDER: &str = "/dev/";
 const PROGRAM_THAT_SHOWS_A_FILE_AT_A_REVISION: (&str, &str) = ("git", "show");
 const PROGRAMS_THAT_CHANGE_THE_FILES_THEY_NAME: [&str; 3] = ["tee", "rm", "touch"];
@@ -252,9 +254,16 @@ pub struct FileTouched {
     pub was_changed: bool,
 }
 
+pub struct TicketCommand {
+    pub action: String,
+    pub repository: Option<String>,
+    pub ticket_number: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct ShellCommandReading {
     pub program_runs: Vec<ProgramRun>,
+    pub ticket_commands: Vec<TicketCommand>,
     pub files_touched: Vec<FileTouched>,
 }
 
@@ -300,6 +309,9 @@ pub fn read_shell_command(
         for file_named in files_named_in_the_arguments(&program_started) {
             let path = names_defined.absolute_path(file_named.word, directory.as_deref());
             reading.note_file(path, file_named.is_changed);
+        }
+        if let Some(ticket_command) = names_defined.ticket_command_in(&program_started) {
+            reading.ticket_commands.push(ticket_command);
         }
         let program_run = ProgramRun {
             program: program_started.program,
@@ -648,6 +660,52 @@ impl NamesTheCommandDefines {
             program: program.to_owned(),
             subcommand: subcommand_of(program, arguments),
             arguments: arguments.to_vec(),
+        })
+    }
+
+    fn ticket_command_in(&self, program_started: &ProgramStarted) -> Option<TicketCommand> {
+        if program_started.program != PROGRAM_THAT_CHANGES_TICKETS {
+            return None;
+        }
+        let (subject, action) = program_started.subcommand.as_deref()?.split_once(' ')?;
+        let action = match subject {
+            "issue" => action.to_owned(),
+            "project" => format!("board {action}"),
+            _ => return None,
+        };
+        let arguments: Vec<String> = program_started
+            .arguments
+            .iter()
+            .map(|argument| self.with_variables_filled_in(argument))
+            .collect();
+        let repository = arguments
+            .iter()
+            .zip(arguments.iter().skip(1))
+            .find(|(flag, _)| FLAGS_THAT_NAME_A_REPOSITORY.contains(&flag.as_str()))
+            .map(|(_, repository)| repository.clone())
+            .or_else(|| {
+                arguments
+                    .iter()
+                    .find_map(|argument| argument.strip_prefix("--repo=").map(str::to_owned))
+            });
+        let ticket_word = arguments
+            .iter()
+            .skip_while(|argument| **argument != "issue")
+            .nth(2)
+            .filter(|_| subject == "issue");
+        let ticket_number = ticket_word.and_then(|word| {
+            word.rsplit('/')
+                .next()
+                .and_then(|last| last.trim_start_matches('#').parse().ok())
+        });
+        let repository_in_a_link = ticket_word
+            .and_then(|word| word.strip_prefix("https://github.com/"))
+            .and_then(|link| link.split_once("/issues/"))
+            .map(|(repository, _)| repository.to_owned());
+        Some(TicketCommand {
+            action,
+            repository: repository.or(repository_in_a_link),
+            ticket_number,
         })
     }
 
