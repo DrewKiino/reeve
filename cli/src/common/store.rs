@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -6,15 +6,19 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::common::transcript_files::TranscriptFile;
+use crate::common::what_changed::{INDEXES_BY_PLACE, WHAT_CHANGED_SCHEMA, WHAT_CHANGED_TRIGGERS};
 use crate::sys::keep_to_the_owner;
 
-const STORE_SCHEMA_VERSION: i64 = 6;
+const STORE_SCHEMA_VERSION: i64 = 7;
 
 const FIRST_SCHEMA_VERSION_THAT_KEEPS_EVERY_LINE: i64 = 6;
 
 const MOST_MS_TO_WAIT_FOR_ANOTHER_WRITER: u64 = 30_000;
 
 const WRITER_CACHE_KILOBYTES: i64 = 128 * 1024;
+
+const LOG_PAGES_BETWEEN_CHECKPOINTS: i64 = 1_000;
+const LOG_PAGES_BETWEEN_CHECKPOINTS_WHILE_MAKING_TABLES: i64 = 50_000;
 
 const TABLES_THAT_CANNOT_BE_READ_AGAIN: [&str; 5] = [
     "squire_run",
@@ -625,6 +629,11 @@ pub struct CharkolTaskChangeRow<'row> {
     pub at_ms: i64,
 }
 
+pub struct AwaitingAccounting {
+    pub session_id: String,
+    pub agent_id: String,
+}
+
 pub struct UnlinkedLaunch {
     pub tool_call_id: String,
     pub kind: Option<String>,
@@ -736,7 +745,8 @@ impl Store {
                 .connection
                 .execute_batch(KEPT_LINES_SCHEMA)
                 .and_then(|()| store.create_the_tables_made_from_lines())
-                .or_say("creating its tables");
+                .or_say("creating its tables")
+                .and_then(|()| store.note_that_its_tables_are_made());
             if let Err(failure) = created {
                 store.roll_back();
                 return Err(failure);
@@ -758,8 +768,8 @@ impl Store {
         self.connection.execute_batch(CONVERSATION_SCHEMA)?;
         self.connection
             .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)?;
-        self.connection
-            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+        self.connection.execute_batch(WHAT_CHANGED_SCHEMA)?;
+        self.connection.execute_batch(WHAT_CHANGED_TRIGGERS)
     }
 
     fn set_aside(
@@ -1572,11 +1582,12 @@ impl Store {
             .or_say("recording a Charkol task revert or reapply")
     }
 
-    pub fn first_launches_without_their_agent(&self) -> Result<Vec<UnlinkedLaunch>, String> {
+    pub fn launches_to_link(&self) -> Result<Vec<UnlinkedLaunch>, String> {
         self.connection
             .prepare_cached(
-                "SELECT tool_call_id, kind, description, launched_ms FROM agent_launch
-                 WHERE launched_session_id IS NULL AND continues_an_agent = 0
+                "SELECT tool_call_id, kind, description, launched_ms FROM launch_to_link
+                 JOIN agent_launch USING (tool_call_id)
+                 WHERE launched_session_id IS NULL
                  ORDER BY launched_ms",
             )
             .and_then(|mut statement| {
@@ -1592,6 +1603,116 @@ impl Store {
                     .collect()
             })
             .or_say("listing agent launches without their agent")
+    }
+
+    pub fn forget_the_launches_to_link(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch("DELETE FROM launch_to_link")
+            .or_say("clearing the agent launches it looked at")
+    }
+
+    pub fn squire_runs_known(&self) -> Result<HashSet<String>, String> {
+        self.connection
+            .prepare_cached("SELECT session_id FROM squire_run")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .or_say("listing the squire runs it knows")
+    }
+
+    pub fn changed_sessions_without_a_squire_run(&self) -> Result<Vec<String>, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT session_id FROM agent_to_settle
+                 JOIN session ON session.session_id = agent_to_settle.agent_id
+                 WHERE NOT EXISTS (SELECT 1 FROM squire_run WHERE squire_run.session_id = session.session_id)",
+            )
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .or_say("listing the sessions that changed")
+    }
+
+    pub fn note_new_lines_of(&self, agent_id: &str) -> Result<(), String> {
+        self.connection
+            .prepare_cached("INSERT OR IGNORE INTO agent_to_settle (agent_id) VALUES (?1)")
+            .and_then(|mut statement| statement.execute(params![agent_id]))
+            .or_say("noting an agent with new lines")?;
+        Ok(())
+    }
+
+    pub fn note_that_it_awaits_accounting(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), String> {
+        self.connection
+            .prepare_cached(
+                "INSERT OR IGNORE INTO agent_to_account (agent_id, session_id) VALUES (?1, ?2)",
+            )
+            .and_then(|mut statement| statement.execute(params![agent_id, session_id]))
+            .or_say("noting an agent that awaits accounting")?;
+        Ok(())
+    }
+
+    pub fn agents_awaiting_accounting(&self) -> Result<Vec<AwaitingAccounting>, String> {
+        self.connection
+            .prepare_cached("SELECT session_id, agent_id FROM agent_to_account")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| {
+                        Ok(AwaitingAccounting {
+                            session_id: row.get(0)?,
+                            agent_id: row.get(1)?,
+                        })
+                    })?
+                    .collect()
+            })
+            .or_say("listing the agents that await accounting")
+    }
+
+    pub fn note_that_it_was_accounted(&self, agent_id: &str) -> Result<(), String> {
+        self.connection
+            .prepare_cached("DELETE FROM agent_to_account WHERE agent_id = ?1")
+            .and_then(|mut statement| statement.execute(params![agent_id]))
+            .or_say("noting that an agent was accounted")?;
+        Ok(())
+    }
+
+    pub fn bytes_read_of(&self, path: &str) -> Result<Option<u64>, String> {
+        self.connection
+            .prepare_cached("SELECT bytes_read FROM transcript_file WHERE path = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![path], |row| {
+                        Ok(row.get::<_, i64>(0)?.unsigned_abs())
+                    })
+                    .optional()
+            })
+            .or_say("reading how far a transcript was read")
+    }
+
+    pub fn index_every_place(&self) -> Result<(), String> {
+        self.connection
+            .execute_batch(INDEXES_BY_PLACE)
+            .or_say("indexing where each line stands")
+    }
+
+    pub fn expect_many_writes(&self, are_many: bool) -> Result<(), String> {
+        let log_pages = if are_many {
+            LOG_PAGES_BETWEEN_CHECKPOINTS_WHILE_MAKING_TABLES
+        } else {
+            LOG_PAGES_BETWEEN_CHECKPOINTS
+        };
+        self.connection
+            .query_row(
+                &format!("PRAGMA wal_autocheckpoint = {log_pages}"),
+                [],
+                |_| Ok(()),
+            )
+            .or_say("setting how often it moves its log into place")
+    }
+
+    pub fn note_that_its_tables_are_made(&self) -> Result<(), String> {
+        self.connection
+            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
+            .or_say("noting its layout")
     }
 
     pub fn earliest_unclaimed_squire_run_after(

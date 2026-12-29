@@ -76,6 +76,26 @@ fn collect_transcripts_in_folder(
     Ok(())
 }
 
+pub fn transcript_files_at(changed_path: &Path) -> Vec<TranscriptFile> {
+    let mut transcript_paths = BTreeSet::new();
+    let Ok(metadata) = fs::symlink_metadata(changed_path) else {
+        return Vec::new();
+    };
+    if metadata.is_dir() {
+        let _ = collect_transcripts_in_folder(changed_path, &mut transcript_paths);
+    } else if metadata.is_file()
+        && changed_path
+            .extension()
+            .is_some_and(|extension| extension == TRANSCRIPT_EXTENSION)
+    {
+        transcript_paths.insert(changed_path.to_owned());
+    }
+    transcript_paths
+        .into_iter()
+        .filter_map(describe_transcript_path)
+        .collect()
+}
+
 fn describe_transcript_path(path: PathBuf) -> Option<TranscriptFile> {
     let file_stem = path.file_stem()?.to_str()?.to_owned();
     let subagents_folder = path.ancestors().skip(1).find(|ancestor| {

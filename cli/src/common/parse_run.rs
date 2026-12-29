@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::common::agent_runs::settle_agent_runs;
-use crate::common::attribution::attribute_agent;
+use crate::common::attribution::{attribute_agent, NewPieces};
 use crate::common::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
 use crate::common::default_places::{charkol_dev_logs_folder, squire_runs_folder};
 use crate::common::kept_lines::{has_a_dictionary, train_dictionaries, LinePacker, LineUnpacker};
@@ -15,8 +15,8 @@ use crate::common::parse::{
 };
 use crate::common::rereading::measure_rereading;
 use crate::common::secrets::without_secrets;
-use crate::common::squire_runs::link_launches_through_squire_runs;
-use crate::common::store::Store;
+use crate::common::squire_runs::{link_new_launches, record_every_squire_run};
+use crate::common::store::{AwaitingAccounting, Store};
 use crate::common::transcript_files::{transcript_files_under, TranscriptFile};
 
 const BYTES_PER_MEGABYTE: f64 = 1_048_576.0;
@@ -42,11 +42,6 @@ pub struct ParseRun {
     pub elapsed_seconds: f64,
 }
 
-pub struct AgentWithNewLines {
-    pub session_id: String,
-    pub agent_id: String,
-}
-
 pub fn read_new_transcript_lines(
     store: &Store,
     requested_paths: &[PathBuf],
@@ -57,9 +52,8 @@ pub fn read_new_transcript_lines(
         transcript_file_count: transcript_files.len() as u64,
         ..ParseRun::default()
     };
-    let agents = keep_new_lines(store, &transcript_files, &mut run)?;
-    link_launches_and_settle(store, &agents, &mut run);
-    account_for(store, &agents, &mut run);
+    keep_new_lines(store, &transcript_files, &mut run)?;
+    settle_and_account_for_everything(store, &mut run)?;
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }
@@ -68,7 +62,7 @@ pub fn keep_new_lines(
     store: &Store,
     transcript_files: &[TranscriptFile],
     run: &mut ParseRun,
-) -> Result<Vec<AgentWithNewLines>, String> {
+) -> Result<Vec<AwaitingAccounting>, String> {
     if !has_a_dictionary(store.connection())? {
         train_dictionaries(store.connection(), sample_lines_of(transcript_files))?;
     }
@@ -79,7 +73,9 @@ pub fn keep_new_lines(
             Ok(file_outcome) => {
                 if file_outcome.lines_added > 0 {
                     run.files_with_new_lines += 1;
-                    agents.push(AgentWithNewLines {
+                }
+                if file_outcome.lines_never_seen_before > 0 {
+                    agents.push(AwaitingAccounting {
                         session_id: transcript_file.session_id.clone(),
                         agent_id: transcript_file.agent_id.clone(),
                     });
@@ -92,34 +88,11 @@ pub fn keep_new_lines(
     Ok(agents)
 }
 
-pub fn link_launches_and_settle(store: &Store, agents: &[AgentWithNewLines], run: &mut ParseRun) {
-    if let Err(failure) = squire_runs_folder().and_then(|squire_runs_folder| {
-        link_launches_through_squire_runs(store, &squire_runs_folder)
-    }) {
-        eprintln!("reeve: {failure}");
-    }
-    settle(store, agents, run);
-}
-
-pub fn settle(store: &Store, agents: &[AgentWithNewLines], run: &mut ParseRun) {
-    let agent_ids: HashSet<String> = agents.iter().map(|agent| agent.agent_id.clone()).collect();
-    if let Err(failure) = settle_agent_runs(store, &agent_ids) {
+pub fn read_every_run_file(store: &Store, run: &mut ParseRun) {
+    if let Err(failure) = squire_runs_folder()
+        .and_then(|squire_runs_folder| record_every_squire_run(store, &squire_runs_folder))
+    {
         run.note_failure(&failure);
-    }
-}
-
-pub fn account_for(store: &Store, agents: &[AgentWithNewLines], run: &mut ParseRun) {
-    let mut sessions: BTreeSet<&str> = BTreeSet::new();
-    for agent in agents {
-        sessions.insert(&agent.session_id);
-        if let Err(failure) = attribute_agent(store, &agent.session_id, &agent.agent_id) {
-            run.note_failure(&failure);
-        }
-    }
-    for session_id in sessions {
-        if let Err(failure) = measure_rereading(store, session_id) {
-            run.note_failure(&failure);
-        }
     }
     match charkol_dev_logs_folder()
         .and_then(|logs_folder| read_charkol_run_files(store, &logs_folder))
@@ -129,8 +102,70 @@ pub fn account_for(store: &Store, agents: &[AgentWithNewLines], run: &mut ParseR
     }
 }
 
+pub fn settle(store: &Store, run: &mut ParseRun) {
+    if let Err(failure) = squire_runs_folder()
+        .and_then(|squire_runs_folder| link_new_launches(store, &squire_runs_folder))
+        .and_then(|()| settle_agent_runs(store))
+    {
+        run.note_failure(&failure);
+    }
+}
+
+pub fn account_for(store: &Store, agents: Vec<AwaitingAccounting>, run: &mut ParseRun) {
+    if agents.is_empty() {
+        return;
+    }
+    if let Err(failure) = store.index_every_place() {
+        run.note_failure(&failure);
+        return;
+    }
+    let mut agents_by_session: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for agent in agents {
+        agents_by_session
+            .entry(agent.session_id)
+            .or_default()
+            .push(agent.agent_id);
+    }
+    for (session_id, agent_ids) in agents_by_session {
+        if let Err(failure) = account_for_a_session(store, &session_id, &agent_ids) {
+            run.note_failure(&failure);
+        }
+    }
+}
+
+fn account_for_a_session(
+    store: &Store,
+    session_id: &str,
+    agent_ids: &[String],
+) -> Result<(), String> {
+    store.begin()?;
+    let accounted = agent_ids
+        .iter()
+        .map(|agent_id| {
+            store.note_that_it_was_accounted(agent_id)?;
+            attribute_agent(store.connection(), session_id, agent_id)
+        })
+        .collect::<Result<Vec<NewPieces>, String>>()
+        .and_then(|new_pieces| measure_rereading(store.connection(), session_id, &new_pieces));
+    match accounted {
+        Ok(()) => store.commit(),
+        Err(failure) => {
+            store.roll_back();
+            Err(failure)
+        }
+    }
+}
+
+fn settle_and_account_for_everything(store: &Store, run: &mut ParseRun) -> Result<(), String> {
+    read_every_run_file(store, run);
+    settle(store, run);
+    account_for(store, store.agents_awaiting_accounting()?, run);
+    Ok(())
+}
+
 pub fn make_the_tables_again(store: &Store) -> Result<ParseRun, String> {
     let started = Instant::now();
+    store.expect_many_writes(true)?;
     store.begin()?;
     if let Err(failure) = store.clear_the_tables_made_from_lines() {
         store.roll_back();
@@ -144,7 +179,6 @@ pub fn make_the_tables_again(store: &Store) -> Result<ParseRun, String> {
     };
     let line_unpacker = LineUnpacker::default();
     let mut records_read_again = HashSet::new();
-    let mut agents = Vec::new();
     for (transcript_file_id, transcript_file) in kept_files {
         match read_kept_lines_again(
             store,
@@ -156,16 +190,13 @@ pub fn make_the_tables_again(store: &Store) -> Result<ParseRun, String> {
             Ok(mut file_outcome) => {
                 file_outcome.lines_added = file_outcome.lines_never_seen_before;
                 run.add_a_file(file_outcome);
-                agents.push(AgentWithNewLines {
-                    session_id: transcript_file.session_id,
-                    agent_id: transcript_file.agent_id,
-                });
             }
             Err(failure) => run.note_failure(&failure),
         }
     }
-    link_launches_and_settle(store, &agents, &mut run);
-    account_for(store, &agents, &mut run);
+    settle_and_account_for_everything(store, &mut run)?;
+    store.note_that_its_tables_are_made()?;
+    store.expect_many_writes(false)?;
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }

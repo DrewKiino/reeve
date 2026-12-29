@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection};
-
-use crate::common::store::Store;
+use rusqlite::{params, Connection, OptionalExtension};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PieceKind {
@@ -151,10 +149,100 @@ struct AgentAttribution {
     text_tokens_per_byte: f64,
 }
 
-pub fn attribute_agent(store: &Store, session_id: &str, agent_id: &str) -> Result<(), String> {
-    let connection = store.connection();
-    let mut attribution = AgentAttribution::default();
-    let events = attribution.load(connection, agent_id)?;
+const BEFORE_THE_FIRST_LINE: i64 = -1;
+const AFTER_THE_LAST_LINE: i64 = i64::MAX;
+
+pub struct NewPieces {
+    pub agent_id: String,
+    pub after_context_piece_id: i64,
+    pub started_over: bool,
+}
+
+struct AccountedSoFar {
+    byte_offset: i64,
+    context_number: u32,
+    last_context_piece_id: i64,
+    measured_text_tokens: f64,
+    measured_text_bytes: f64,
+    totals: Totals,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    requests: i64,
+    prompt_tokens: f64,
+    attributed_prompt_tokens: f64,
+    output_tokens: f64,
+    attributed_output_tokens: f64,
+    shrinks_without_a_compaction: u32,
+    growths_with_nothing_recorded: u32,
+}
+
+impl AccountedSoFar {
+    fn nothing() -> AccountedSoFar {
+        AccountedSoFar {
+            byte_offset: BEFORE_THE_FIRST_LINE,
+            context_number: 0,
+            last_context_piece_id: 0,
+            measured_text_tokens: 0.0,
+            measured_text_bytes: 0.0,
+            totals: Totals::default(),
+        }
+    }
+
+    fn is_after_a_compaction(&self) -> bool {
+        self.byte_offset > BEFORE_THE_FIRST_LINE
+    }
+}
+
+pub fn attribute_agent(
+    connection: &Connection,
+    session_id: &str,
+    agent_id: &str,
+) -> Result<NewPieces, String> {
+    let started_over = must_start_over(connection, agent_id)?;
+    let mut so_far = if started_over {
+        forget_what_was_accounted(connection, agent_id)?;
+        AccountedSoFar::nothing()
+    } else {
+        accounted_so_far(connection, agent_id)?.unwrap_or_else(AccountedSoFar::nothing)
+    };
+    let new_pieces = NewPieces {
+        agent_id: agent_id.to_owned(),
+        after_context_piece_id: so_far.last_context_piece_id,
+        started_over,
+    };
+    clear_the_open_context(connection, agent_id, so_far.last_context_piece_id)?;
+    while let Some(compaction) = next_compaction(connection, agent_id, so_far.byte_offset)? {
+        so_far = attribute_a_context(connection, session_id, agent_id, &so_far, compaction)?;
+        remember_what_was_accounted(connection, agent_id, &so_far)?;
+    }
+    let with_the_open_context = attribute_a_context(
+        connection,
+        session_id,
+        agent_id,
+        &so_far,
+        AFTER_THE_LAST_LINE,
+    )?;
+    write_the_check(connection, session_id, agent_id, &with_the_open_context)?;
+    Ok(new_pieces)
+}
+
+fn attribute_a_context(
+    connection: &Connection,
+    session_id: &str,
+    agent_id: &str,
+    so_far: &AccountedSoFar,
+    last_byte_offset: i64,
+) -> Result<AccountedSoFar, String> {
+    let mut attribution = AgentAttribution {
+        context_number: so_far.context_number,
+        a_compaction_came_since_the_last_request: so_far.is_after_a_compaction(),
+        measured_text_tokens_from_outside_the_model: so_far.measured_text_tokens,
+        measured_text_bytes_from_outside_the_model: so_far.measured_text_bytes,
+        ..AgentAttribution::default()
+    };
+    let events = attribution.load(connection, agent_id, so_far.byte_offset, last_byte_offset)?;
     let mut measuring_text_tokens_per_byte = attribution.clone();
     for event in events.iter().cloned() {
         measuring_text_tokens_per_byte.take(event);
@@ -165,29 +253,220 @@ pub fn attribute_agent(store: &Store, session_id: &str, agent_id: &str) -> Resul
         attribution.take(event);
     }
     attribution.split_each_start_among_its_recorded_members();
-    store.begin()?;
-    match attribution.write(connection, session_id, agent_id) {
-        Ok(()) => store.commit(),
-        Err(store_failure) => {
-            store.roll_back();
-            Err(store_failure)
-        }
+    let attributed = attribution.write(connection, session_id, agent_id)?;
+    let before = so_far.totals;
+    Ok(AccountedSoFar {
+        byte_offset: last_byte_offset,
+        context_number: attribution.context_number,
+        last_context_piece_id: attributed
+            .last_context_piece_id
+            .unwrap_or(so_far.last_context_piece_id),
+        measured_text_tokens: attribution.measured_text_tokens_from_outside_the_model,
+        measured_text_bytes: attribution.measured_text_bytes_from_outside_the_model,
+        totals: Totals {
+            requests: before.requests + attribution.requests.len() as i64,
+            prompt_tokens: before.prompt_tokens
+                + attribution
+                    .requests
+                    .iter()
+                    .map(RequestFacts::context_tokens)
+                    .sum::<f64>(),
+            attributed_prompt_tokens: before.attributed_prompt_tokens + attributed.prompt_tokens,
+            output_tokens: before.output_tokens
+                + attribution
+                    .requests
+                    .iter()
+                    .map(|request| request.output_tokens)
+                    .sum::<f64>(),
+            attributed_output_tokens: before.attributed_output_tokens + attributed.output_tokens,
+            shrinks_without_a_compaction: before.shrinks_without_a_compaction
+                + attribution.shrinks_without_a_compaction,
+            growths_with_nothing_recorded: before.growths_with_nothing_recorded
+                + attribution.growths_with_nothing_recorded,
+        },
+    })
+}
+
+fn must_start_over(connection: &Connection, agent_id: &str) -> Result<bool, String> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM accounted_so_far WHERE agent_id = ?1 AND must_start_over = 1)",
+        )
+        .and_then(|mut statement| statement.query_row(params![agent_id], |row| row.get(0)))
+        .map_err(describe_failure)
+}
+
+fn accounted_so_far(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Option<AccountedSoFar>, String> {
+    connection
+        .prepare_cached(
+            "SELECT byte_offset, context_number, last_context_piece_id, measured_text_tokens, measured_text_bytes,
+                    requests, prompt_tokens, attributed_prompt_tokens, output_tokens, attributed_output_tokens,
+                    shrinks_without_a_compaction, growths_with_nothing_recorded
+             FROM accounted_so_far WHERE agent_id = ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row(params![agent_id], |row| {
+                    Ok(AccountedSoFar {
+                        byte_offset: row.get(0)?,
+                        context_number: row.get(1)?,
+                        last_context_piece_id: row.get(2)?,
+                        measured_text_tokens: row.get(3)?,
+                        measured_text_bytes: row.get(4)?,
+                        totals: Totals {
+                            requests: row.get(5)?,
+                            prompt_tokens: row.get(6)?,
+                            attributed_prompt_tokens: row.get(7)?,
+                            output_tokens: row.get(8)?,
+                            attributed_output_tokens: row.get(9)?,
+                            shrinks_without_a_compaction: row.get(10)?,
+                            growths_with_nothing_recorded: row.get(11)?,
+                        },
+                    })
+                })
+                .optional()
+        })
+        .map_err(describe_failure)
+}
+
+fn remember_what_was_accounted(
+    connection: &Connection,
+    agent_id: &str,
+    so_far: &AccountedSoFar,
+) -> Result<(), String> {
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO accounted_so_far (agent_id, must_start_over, byte_offset, context_number,
+             last_context_piece_id, measured_text_tokens, measured_text_bytes, requests, prompt_tokens,
+             attributed_prompt_tokens, output_tokens, attributed_output_tokens, shrinks_without_a_compaction,
+             growths_with_nothing_recorded)
+             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                agent_id,
+                so_far.byte_offset,
+                so_far.context_number,
+                so_far.last_context_piece_id,
+                so_far.measured_text_tokens,
+                so_far.measured_text_bytes,
+                so_far.totals.requests,
+                so_far.totals.prompt_tokens,
+                so_far.totals.attributed_prompt_tokens,
+                so_far.totals.output_tokens,
+                so_far.totals.attributed_output_tokens,
+                so_far.totals.shrinks_without_a_compaction,
+                so_far.totals.growths_with_nothing_recorded
+            ])
+        })
+        .map(|_| ())
+        .map_err(describe_failure)
+}
+
+fn forget_what_was_accounted(connection: &Connection, agent_id: &str) -> Result<(), String> {
+    for forgetting in [
+        "DELETE FROM accounted_so_far WHERE agent_id = ?1",
+        "UPDATE tool_call SET result_read_by_message_id = NULL WHERE agent_id = ?1 AND result_read_by_message_id IS NOT NULL",
+    ] {
+        connection
+            .execute(forgetting, params![agent_id])
+            .map_err(describe_failure)?;
     }
+    Ok(())
+}
+
+fn clear_the_open_context(
+    connection: &Connection,
+    agent_id: &str,
+    last_context_piece_id: i64,
+) -> Result<(), String> {
+    for clearing in [
+        "DELETE FROM context_piece_spend WHERE context_piece_id IN (
+             SELECT context_piece_id FROM context_piece WHERE agent_id = ?1 AND context_piece_id > ?2)",
+        "DELETE FROM context_piece WHERE agent_id = ?1 AND context_piece_id > ?2",
+    ] {
+        connection
+            .prepare_cached(clearing)
+            .and_then(|mut statement| statement.execute(params![agent_id, last_context_piece_id]))
+            .map_err(describe_failure)?;
+    }
+    Ok(())
+}
+
+fn next_compaction(
+    connection: &Connection,
+    agent_id: &str,
+    after_byte_offset: i64,
+) -> Result<Option<i64>, String> {
+    connection
+        .prepare_cached(
+            "SELECT MIN(byte_offset) FROM compaction WHERE agent_id = ?1 AND byte_offset > ?2",
+        )
+        .and_then(|mut statement| {
+            statement.query_row(params![agent_id, after_byte_offset], |row| row.get(0))
+        })
+        .map_err(describe_failure)
+}
+
+fn write_the_check(
+    connection: &Connection,
+    session_id: &str,
+    agent_id: &str,
+    accounted: &AccountedSoFar,
+) -> Result<(), String> {
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO attribution_check (agent_id, session_id, requests, prompt_tokens, attributed_prompt_tokens,
+             output_tokens, attributed_output_tokens, contexts, shrinks_without_a_compaction, growths_with_nothing_recorded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .and_then(|mut statement| {
+            statement.execute(params![
+                agent_id,
+                session_id,
+                accounted.totals.requests,
+                accounted.totals.prompt_tokens,
+                accounted.totals.attributed_prompt_tokens,
+                accounted.totals.output_tokens,
+                accounted.totals.attributed_output_tokens,
+                accounted.context_number,
+                accounted.totals.shrinks_without_a_compaction,
+                accounted.totals.growths_with_nothing_recorded
+            ])
+        })
+        .map(|_| ())
+        .map_err(describe_failure)
+}
+
+struct Attributed {
+    prompt_tokens: f64,
+    output_tokens: f64,
+    last_context_piece_id: Option<i64>,
 }
 
 impl AgentAttribution {
-    fn load(&mut self, connection: &Connection, agent_id: &str) -> Result<Vec<Event>, String> {
+    fn load(
+        &mut self,
+        connection: &Connection,
+        agent_id: &str,
+        after_byte_offset: i64,
+        last_byte_offset: i64,
+    ) -> Result<Vec<Event>, String> {
+        let lines_of_the_context = params![agent_id, after_byte_offset, last_byte_offset];
         let mut events_by_byte: Vec<(i64, u8, Event)> = Vec::new();
         let mut statement = connection
             .prepare_cached(
                 "SELECT message_id, COALESCE(model, ''), input_tokens, cache_write_tokens, cache_write_1h_tokens,
                         cache_read_tokens, output_tokens, thinking_tokens, text_json_bytes, thinking_json_bytes,
                         first_entry_byte_offset
-                 FROM request WHERE agent_id = ?1",
+                 FROM request WHERE agent_id = ?1 AND first_entry_byte_offset > ?2 AND first_entry_byte_offset <= ?3",
             )
             .map_err(describe_failure)?;
         let mut rows = statement
-            .query(params![agent_id])
+            .query(lines_of_the_context)
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             let byte_offset: i64 = row.get(10).map_err(describe_failure)?;
@@ -210,11 +489,15 @@ impl AgentAttribution {
                 "SELECT tool_call_id, message_id, tool_name, input_json_bytes,
                         CASE WHEN result_image_tokens IS NULL THEN COALESCE(result_json_bytes, 0) ELSE result_text_bytes END,
                         COALESCE(result_image_tokens, 0), result_byte_offset
-                 FROM tool_call WHERE agent_id = ?1 ORDER BY call_byte_offset",
+                 FROM tool_call WHERE tool_call_id IN (
+                     SELECT tool_call_id FROM tool_call WHERE agent_id = ?1 AND call_byte_offset > ?2 AND call_byte_offset <= ?3
+                     UNION
+                     SELECT tool_call_id FROM tool_call WHERE agent_id = ?1 AND result_byte_offset > ?2 AND result_byte_offset <= ?3)
+                 ORDER BY call_byte_offset",
             )
             .map_err(describe_failure)?;
         let mut rows = statement
-            .query(params![agent_id])
+            .query(lines_of_the_context)
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             let message_id: String = row.get(1).map_err(describe_failure)?;
@@ -232,17 +515,19 @@ impl AgentAttribution {
                 .entry(message_id)
                 .or_default()
                 .push(tool_call);
-            if let Some(result_byte_offset) = result_byte_offset {
+            if let Some(result_byte_offset) = result_byte_offset.filter(|byte_offset| {
+                *byte_offset > after_byte_offset && *byte_offset <= last_byte_offset
+            }) {
                 events_by_byte.push((result_byte_offset, 1, Event::ToolResult(tool_call)));
             }
         }
         let mut statement = connection
             .prepare_cached(
-                "SELECT byte_offset, content_json_bytes, is_meta, is_compact_summary FROM prompt WHERE agent_id = ?1",
+                "SELECT byte_offset, content_json_bytes, is_meta, is_compact_summary FROM prompt WHERE agent_id = ?1 AND byte_offset > ?2 AND byte_offset <= ?3",
             )
             .map_err(describe_failure)?;
         let mut rows = statement
-            .query(params![agent_id])
+            .query(lines_of_the_context)
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             events_by_byte.push((
@@ -257,11 +542,11 @@ impl AgentAttribution {
         }
         let mut statement = connection
             .prepare_cached(
-                "SELECT byte_offset, attachment_kind, rendered_json_bytes FROM attachment WHERE agent_id = ?1",
+                "SELECT byte_offset, attachment_kind, rendered_json_bytes FROM attachment WHERE agent_id = ?1 AND byte_offset > ?2 AND byte_offset <= ?3",
             )
             .map_err(describe_failure)?;
         let mut rows = statement
-            .query(params![agent_id])
+            .query(lines_of_the_context)
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             events_by_byte.push((
@@ -274,10 +559,10 @@ impl AgentAttribution {
             ));
         }
         let mut statement = connection
-            .prepare_cached("SELECT byte_offset FROM compaction WHERE agent_id = ?1")
+            .prepare_cached("SELECT byte_offset FROM compaction WHERE agent_id = ?1 AND byte_offset > ?2 AND byte_offset <= ?3")
             .map_err(describe_failure)?;
         let mut rows = statement
-            .query(params![agent_id])
+            .query(lines_of_the_context)
             .map_err(describe_failure)?;
         while let Some(row) = rows.next().map_err(describe_failure)? {
             events_by_byte.push((row.get(0).map_err(describe_failure)?, 1, Event::Compaction));
@@ -670,21 +955,7 @@ impl AgentAttribution {
         connection: &Connection,
         session_id: &str,
         agent_id: &str,
-    ) -> Result<(), String> {
-        for cleared_table in ["context_piece", "context_piece_spend", "attribution_check"] {
-            connection
-                .execute(
-                    &format!("DELETE FROM {cleared_table} WHERE agent_id = ?1"),
-                    params![agent_id],
-                )
-                .map_err(describe_failure)?;
-        }
-        connection
-            .execute(
-                "UPDATE tool_call SET result_read_by_message_id = NULL WHERE agent_id = ?1 AND result_read_by_message_id IS NOT NULL",
-                params![agent_id],
-            )
-            .map_err(describe_failure)?;
+    ) -> Result<Attributed, String> {
         let mut insert_piece = connection
             .prepare_cached(
                 "INSERT INTO context_piece (session_id, agent_id, kind, detail, tool_call_id, tool_name,
@@ -701,6 +972,7 @@ impl AgentAttribution {
             .map_err(describe_failure)?;
         let mut attributed_prompt_tokens = 0.0;
         let mut attributed_output_tokens = 0.0;
+        let mut last_context_piece_id = None;
         for piece in &self.pieces {
             let carried_tokens: f64 = piece
                 .spend_by_model
@@ -732,6 +1004,7 @@ impl AgentAttribution {
                 ])
                 .map_err(describe_failure)?;
             let context_piece_id = connection.last_insert_rowid();
+            last_context_piece_id = Some(context_piece_id);
             for (model, spend) in &piece.spend_by_model {
                 insert_spend
                     .execute(params![
@@ -748,7 +1021,7 @@ impl AgentAttribution {
         }
         let mut mark_reader = connection
             .prepare_cached(
-                "UPDATE tool_call SET result_read_by_message_id = ?2 WHERE tool_call_id = ?1",
+                "UPDATE tool_call SET result_read_by_message_id = ?2 WHERE tool_call_id = ?1 AND result_read_by_message_id IS NOT ?2",
             )
             .map_err(describe_failure)?;
         for tool_call in &self.tool_calls {
@@ -761,26 +1034,11 @@ impl AgentAttribution {
                     .map_err(describe_failure)?;
             }
         }
-        connection
-            .execute(
-                "INSERT INTO attribution_check (agent_id, session_id, requests, prompt_tokens, attributed_prompt_tokens,
-                 output_tokens, attributed_output_tokens, contexts, shrinks_without_a_compaction, growths_with_nothing_recorded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    agent_id,
-                    session_id,
-                    self.requests.len() as i64,
-                    self.requests.iter().map(RequestFacts::context_tokens).sum::<f64>(),
-                    attributed_prompt_tokens,
-                    self.requests.iter().map(|request| request.output_tokens).sum::<f64>(),
-                    attributed_output_tokens,
-                    self.context_number,
-                    self.shrinks_without_a_compaction,
-                    self.growths_with_nothing_recorded
-                ],
-            )
-            .map_err(describe_failure)?;
-        Ok(())
+        Ok(Attributed {
+            prompt_tokens: attributed_prompt_tokens,
+            output_tokens: attributed_output_tokens,
+            last_context_piece_id,
+        })
     }
 }
 
