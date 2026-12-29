@@ -346,6 +346,16 @@ impl<'reading> FileReading<'reading> {
             &self.transcript_file.agent_id,
             &self.session_facts,
         )?;
+        if self.outcome.lines_added > 0 || self.outcome.lines_never_seen_before > 0 {
+            self.store
+                .note_new_lines_of(&self.transcript_file.agent_id)?;
+        }
+        if self.outcome.lines_never_seen_before > 0 {
+            self.store.note_that_it_awaits_accounting(
+                &self.transcript_file.session_id,
+                &self.transcript_file.agent_id,
+            )?;
+        }
         for (record_type, tally) in &self.outcome.record_type_tallies {
             self.store.add_record_type_count(
                 self.transcript_file_id,

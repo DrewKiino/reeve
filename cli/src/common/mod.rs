@@ -26,4 +26,6 @@ mod tool_result_pictures;
 mod transcript_files;
 mod transcript_records;
 mod transcript_text;
+mod transcript_watch;
+mod what_changed;
 pub mod writing_turn;

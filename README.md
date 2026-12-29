@@ -34,7 +34,7 @@ reeve farm stop
 reeve status
 ```
 
-`farm start` reads new lines within seconds of their being written, and starts again after a restart. `farm stop` turns that off until the next `farm start`. `status` shows whether the farm is on, the folders it watches, and how much of each is not read yet.
+`farm start` reads new lines within seconds of their being written, and starts again after a restart. The system tells it which files changed, and it looks through every folder once in five minutes. `farm stop` turns that off until the next `farm start`. `status` shows whether the farm is on, the folders it watches, and how much of each is not read yet.
 
 ```
 reeve farm add ~/.claude-2 --name second

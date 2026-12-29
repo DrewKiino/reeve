@@ -1,10 +1,10 @@
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::common::attribution::NewPieces;
 use crate::common::kept_lines::LineUnpacker;
-use crate::common::store::Store;
 use crate::common::transcript_records::{
     AssistantRecord, ContentBlock, TextPart, UserRecord, WrittenInput,
 };
@@ -12,12 +12,13 @@ use crate::common::transcript_records::{
 const TOOL_RESULT_PIECE: &str = "tool result";
 const TOOL_INPUT_PIECE: &str = "tool input";
 const TOOLS_WHOSE_INPUT_IS_FILE_TEXT: [&str; 3] = ["Edit", "Write", "MultiEdit"];
-const KEY_BEFORE_THE_FIRST_LINE: u64 = 0;
+const KEY_BEFORE_THE_FIRST_LINE: i64 = 0;
+const PASSAGE_HASH_KEY: &[u8; 32] = b"reeve: a line and the one before";
 const PLACES_SEEN: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Reader {
-    agent_number: u32,
+    reader_number: i64,
     context_number: u32,
 }
 
@@ -29,11 +30,6 @@ enum SeenBefore {
     WrittenByAnotherAgent = 3,
 }
 
-struct Sightings {
-    was_first_written_by_an_agent: bool,
-    readers: Vec<Reader>,
-}
-
 struct TextEntering {
     at_ms: i64,
     is_a_tool_result: bool,
@@ -42,43 +38,154 @@ struct TextEntering {
     record_id: i64,
 }
 
-#[derive(Default)]
-struct SeenText {
-    sightings_by_key: HashMap<u64, Sightings>,
+struct SeenContext {
+    context_number: u32,
+    is_new: bool,
 }
 
-impl SeenText {
-    fn seen_before(&self, key: u64, reader: Reader) -> Option<SeenBefore> {
-        let sightings = self.sightings_by_key.get(&key)?;
-        match sightings
-            .readers
-            .iter()
-            .find(|earlier| earlier.agent_number == reader.agent_number)
-        {
-            Some(earlier) if earlier.context_number == reader.context_number => {
-                Some(SeenBefore::StillInContext)
-            }
-            Some(_) => Some(SeenBefore::InAnEarlierContext),
-            None if sightings.was_first_written_by_an_agent => {
-                Some(SeenBefore::WrittenByAnotherAgent)
-            }
-            None => Some(SeenBefore::ReadByAnotherAgent),
+struct SeenText<'store> {
+    connection: &'store Connection,
+    session_number: i64,
+    holds_the_whole_session: bool,
+    contexts: HashMap<(i64, i64), Option<SeenContext>>,
+    first_written_by_an_agent: HashMap<i64, Option<bool>>,
+}
+
+impl SeenText<'_> {
+    fn seen_before(&mut self, key: i64, reader: Reader) -> Result<Option<SeenBefore>, String> {
+        if let Some(earlier) = self.context_of(key, reader.reader_number)? {
+            return Ok(Some(if earlier == reader.context_number {
+                SeenBefore::StillInContext
+            } else {
+                SeenBefore::InAnEarlierContext
+            }));
         }
+        Ok(self
+            .was_first_written_by_an_agent(key)?
+            .map(|was_first_written_by_an_agent| {
+                if was_first_written_by_an_agent {
+                    SeenBefore::WrittenByAnotherAgent
+                } else {
+                    SeenBefore::ReadByAnotherAgent
+                }
+            }))
     }
 
-    fn note(&mut self, key: u64, reader: Reader, was_written_by_the_agent: bool) {
-        let sightings = self.sightings_by_key.entry(key).or_insert(Sightings {
-            was_first_written_by_an_agent: was_written_by_the_agent,
-            readers: Vec::new(),
-        });
-        match sightings
-            .readers
-            .iter_mut()
-            .find(|earlier| earlier.agent_number == reader.agent_number)
-        {
-            Some(earlier) => earlier.context_number = reader.context_number,
-            None => sightings.readers.push(reader),
+    fn context_of(&mut self, key: i64, reader_number: i64) -> Result<Option<u32>, String> {
+        let seen = match self.contexts.entry((key, reader_number)) {
+            Entry::Occupied(seen) => seen.into_mut(),
+            Entry::Vacant(not_looked_up) => {
+                let context_number: Option<u32> = if self.holds_the_whole_session {
+                    None
+                } else {
+                    self.connection
+                        .prepare_cached(
+                            "SELECT context_number FROM seen_text
+                             WHERE session_number = ?1 AND text_key = ?2 AND reader_number = ?3",
+                        )
+                        .and_then(|mut statement| {
+                            statement
+                                .query_row(
+                                    params![self.session_number, key, reader_number],
+                                    |row| row.get(0),
+                                )
+                                .optional()
+                        })
+                        .map_err(describe_failure)?
+                };
+                not_looked_up.insert(context_number.map(|context_number| SeenContext {
+                    context_number,
+                    is_new: false,
+                }))
+            }
+        };
+        Ok(seen.as_ref().map(|seen| seen.context_number))
+    }
+
+    fn was_first_written_by_an_agent(&mut self, key: i64) -> Result<Option<bool>, String> {
+        if let Some(known) = self.first_written_by_an_agent.get(&key) {
+            return Ok(*known);
         }
+        let was_first_written_by_an_agent = if self.holds_the_whole_session {
+            None
+        } else {
+            self.connection
+                .prepare_cached(
+                    "SELECT was_first_written_by_an_agent FROM seen_text
+                     WHERE session_number = ?1 AND text_key = ?2 LIMIT 1",
+                )
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(params![self.session_number, key], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(describe_failure)?
+        };
+        self.first_written_by_an_agent
+            .insert(key, was_first_written_by_an_agent);
+        Ok(was_first_written_by_an_agent)
+    }
+
+    fn note(
+        &mut self,
+        key: i64,
+        reader: Reader,
+        was_written_by_the_agent: bool,
+    ) -> Result<(), String> {
+        if self.context_of(key, reader.reader_number)? == Some(reader.context_number) {
+            return Ok(());
+        }
+        if self.was_first_written_by_an_agent(key)?.is_none() {
+            self.first_written_by_an_agent
+                .insert(key, Some(was_written_by_the_agent));
+        }
+        self.contexts.insert(
+            (key, reader.reader_number),
+            Some(SeenContext {
+                context_number: reader.context_number,
+                is_new: true,
+            }),
+        );
+        Ok(())
+    }
+
+    fn keep(self) -> Result<(), String> {
+        let mut new_contexts: Vec<((i64, i64), u32)> = self
+            .contexts
+            .iter()
+            .filter_map(|(place, seen)| {
+                seen.as_ref()
+                    .filter(|seen| seen.is_new)
+                    .map(|seen| (*place, seen.context_number))
+            })
+            .collect();
+        new_contexts.sort_unstable();
+        let mut keep_context = self
+            .connection
+            .prepare_cached(
+                "INSERT INTO seen_text (session_number, text_key, reader_number, context_number, was_first_written_by_an_agent)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_number, text_key, reader_number) DO UPDATE SET context_number = excluded.context_number",
+            )
+            .map_err(describe_failure)?;
+        for ((key, reader_number), context_number) in new_contexts {
+            let was_first_written_by_an_agent = self
+                .first_written_by_an_agent
+                .get(&key)
+                .copied()
+                .flatten()
+                .unwrap_or(false);
+            keep_context
+                .execute(params![
+                    self.session_number,
+                    key,
+                    reader_number,
+                    context_number,
+                    was_first_written_by_an_agent
+                ])
+                .map_err(describe_failure)?;
+        }
+        Ok(())
     }
 }
 
@@ -89,14 +196,60 @@ struct ResultReread {
     passage_bytes_seen: [u64; PLACES_SEEN],
 }
 
-pub fn measure_rereading(store: &Store, session_id: &str) -> Result<(), String> {
-    let connection = store.connection();
-    let texts_entering = texts_entering_in_order(connection, session_id)?;
+pub fn measure_rereading(
+    connection: &Connection,
+    session_id: &str,
+    new_pieces: &[NewPieces],
+) -> Result<(), String> {
+    let starts_over = new_pieces.iter().any(|pieces| pieces.started_over);
+    if starts_over {
+        forget_what_was_compared(connection, session_id)?;
+    }
+    let texts_entering = if starts_over {
+        texts_not_compared_yet(connection, session_id, None)?
+    } else {
+        let mut texts_entering = Vec::new();
+        for pieces in new_pieces {
+            texts_entering.extend(texts_not_compared_yet(
+                connection,
+                session_id,
+                Some(pieces),
+            )?);
+        }
+        texts_entering
+    };
+    if texts_entering.is_empty() {
+        return Ok(());
+    }
+    compare_in_order(connection, session_id, texts_entering)
+}
+
+fn compare_in_order(
+    connection: &Connection,
+    session_id: &str,
+    mut texts_entering: Vec<TextEntering>,
+) -> Result<(), String> {
+    texts_entering.sort_by(|first, second| {
+        (first.at_ms, first.is_a_tool_result, &first.tool_call_id).cmp(&(
+            second.at_ms,
+            second.is_a_tool_result,
+            &second.tool_call_id,
+        ))
+    });
     let kept_lines = LineUnpacker::default();
-    let mut lines_seen = SeenText::default();
-    let mut passages_seen = SeenText::default();
-    let mut rereads: Vec<(String, ResultReread)> = Vec::new();
+    let mut seen_text = seen_text_of(connection, session_id)?;
+    let mut mark_as_compared = connection
+        .prepare_cached(
+            "INSERT INTO compared_text (tool_call_id, is_a_tool_result) VALUES (?1, ?2)",
+        )
+        .map_err(describe_failure)?;
     for text_entering in texts_entering {
+        mark_as_compared
+            .execute(params![
+                text_entering.tool_call_id,
+                text_entering.is_a_tool_result
+            ])
+            .map_err(describe_failure)?;
         let Some(text) = kept_lines
             .line_of_a_record(connection, text_entering.record_id)?
             .and_then(|line| text_that_entered(&line, &text_entering))
@@ -104,63 +257,119 @@ pub fn measure_rereading(store: &Store, session_id: &str) -> Result<(), String> 
             continue;
         };
         let mut reread = ResultReread::default();
-        let mut keys_to_note: Vec<(u64, u64)> = Vec::new();
+        let mut keys_to_note: Vec<i64> = Vec::new();
         let mut line_key_before = KEY_BEFORE_THE_FIRST_LINE;
         for line in text.lines().map(line_without_its_number) {
             if line.is_empty() {
                 continue;
             }
-            let line_key = key_of(&line);
-            let passage_key = key_of(&(line_key_before, line_key));
+            let line_key = key_of_a_line(line);
+            let passage_key = key_of_a_passage(line_key_before, line_key);
             line_key_before = line_key;
             let line_bytes = line.len() as u64;
             reread.text_bytes += line_bytes;
-            if let Some(seen_before) = lines_seen.seen_before(line_key, text_entering.reader) {
+            if let Some(seen_before) = seen_text.seen_before(line_key, text_entering.reader)? {
                 reread.line_bytes_seen[seen_before as usize] += line_bytes;
             }
-            if let Some(seen_before) = passages_seen.seen_before(passage_key, text_entering.reader)
-            {
+            if let Some(seen_before) = seen_text.seen_before(passage_key, text_entering.reader)? {
                 reread.passage_bytes_seen[seen_before as usize] += line_bytes;
             }
-            keys_to_note.push((line_key, passage_key));
+            keys_to_note.extend([line_key, passage_key]);
         }
-        let was_written_by_the_agent = !text_entering.is_a_tool_result;
-        for (line_key, passage_key) in keys_to_note {
-            lines_seen.note(line_key, text_entering.reader, was_written_by_the_agent);
-            passages_seen.note(passage_key, text_entering.reader, was_written_by_the_agent);
+        for key in keys_to_note {
+            seen_text.note(key, text_entering.reader, !text_entering.is_a_tool_result)?;
         }
         if text_entering.is_a_tool_result {
-            rereads.push((text_entering.tool_call_id, reread));
+            write_reread(connection, session_id, &text_entering.tool_call_id, &reread)?;
         }
     }
-    store.begin()?;
-    match write_rereads(connection, session_id, &rereads) {
-        Ok(()) => store.commit(),
-        Err(store_failure) => {
-            store.roll_back();
-            Err(store_failure)
-        }
-    }
+    seen_text.keep()
 }
 
-fn texts_entering_in_order(
+fn seen_text_of<'store>(
+    connection: &'store Connection,
+    session_id: &str,
+) -> Result<SeenText<'store>, String> {
+    let session_number: i64 = connection
+        .prepare_cached("SELECT MIN(reader_number) FROM reader WHERE session_id = ?1")
+        .and_then(|mut statement| statement.query_row(params![session_id], |row| row.get(0)))
+        .map_err(describe_failure)?;
+    let was_compared_before: bool = connection
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM seen_text WHERE session_number = ?1)")
+        .and_then(|mut statement| statement.query_row(params![session_number], |row| row.get(0)))
+        .map_err(describe_failure)?;
+    Ok(SeenText {
+        connection,
+        session_number,
+        holds_the_whole_session: !was_compared_before,
+        contexts: HashMap::new(),
+        first_written_by_an_agent: HashMap::new(),
+    })
+}
+
+fn forget_what_was_compared(connection: &Connection, session_id: &str) -> Result<(), String> {
+    for forgetting in [
+        "DELETE FROM seen_text WHERE session_number = (SELECT MIN(reader_number) FROM reader WHERE session_id = ?1)",
+        "DELETE FROM compared_text WHERE tool_call_id IN (SELECT tool_call_id FROM tool_call WHERE session_id = ?1)",
+        "DELETE FROM result_reread WHERE session_id = ?1",
+    ] {
+        connection
+            .execute(forgetting, params![session_id])
+            .map_err(describe_failure)?;
+    }
+    Ok(())
+}
+
+fn number_of_a_reader(
     connection: &Connection,
     session_id: &str,
+    agent_id: &str,
+) -> Result<i64, String> {
+    connection
+        .prepare_cached("INSERT INTO reader (agent_id, session_id) VALUES (?1, ?2) ON CONFLICT(agent_id) DO NOTHING")
+        .and_then(|mut statement| statement.execute(params![agent_id, session_id]))
+        .map_err(describe_failure)?;
+    connection
+        .prepare_cached("SELECT reader_number FROM reader WHERE agent_id = ?1")
+        .and_then(|mut statement| statement.query_row(params![agent_id], |row| row.get(0)))
+        .map_err(describe_failure)
+}
+
+fn texts_not_compared_yet(
+    connection: &Connection,
+    session_id: &str,
+    only_of: Option<&NewPieces>,
 ) -> Result<Vec<TextEntering>, String> {
+    let which_pieces = if only_of.is_some() {
+        "context_piece.agent_id = ?1 AND context_piece.context_piece_id > ?2"
+    } else {
+        "context_piece.session_id = ?1 AND context_piece.context_piece_id > ?2"
+    };
+    let (whose, after_context_piece_id) = only_of.map_or((session_id, 0), |pieces| {
+        (pieces.agent_id.as_str(), pieces.after_context_piece_id)
+    });
     let mut statement = connection
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT context_piece.tool_call_id, context_piece.agent_id, context_piece.context_number,
                     context_piece.kind, tool_call.tool_name, tool_call.called_ms, tool_call.returned_ms,
                     tool_call.call_record_id, tool_call.result_record_id
              FROM context_piece
              JOIN tool_call ON tool_call.tool_call_id = context_piece.tool_call_id
-             WHERE context_piece.session_id = ?1 AND context_piece.kind IN (?2, ?3)",
-        )
+             WHERE {which_pieces} AND +context_piece.kind IN (?3, ?4)
+               AND NOT EXISTS (SELECT 1 FROM compared_text
+                               WHERE compared_text.tool_call_id = context_piece.tool_call_id
+                                 AND compared_text.is_a_tool_result = (context_piece.kind = ?3))"
+        ))
         .map_err(describe_failure)?;
     let mut rows = statement
-        .query(params![session_id, TOOL_RESULT_PIECE, TOOL_INPUT_PIECE])
+        .query(params![
+            whose,
+            after_context_piece_id,
+            TOOL_RESULT_PIECE,
+            TOOL_INPUT_PIECE
+        ])
         .map_err(describe_failure)?;
-    let mut agent_numbers: HashMap<String, u32> = HashMap::new();
+    let mut reader_numbers: HashMap<String, i64> = HashMap::new();
     let mut texts_entering: Vec<TextEntering> = Vec::new();
     while let Some(row) = rows.next().map_err(describe_failure)? {
         let agent_id: String = row.get(1).map_err(describe_failure)?;
@@ -183,27 +392,25 @@ fn texts_entering_in_order(
         } else {
             (called_ms, call_record_id)
         };
-        let next_agent_number = agent_numbers.len() as u32;
-        let agent_number = *agent_numbers.entry(agent_id).or_insert(next_agent_number);
-        let context_number: i64 = row.get(2).map_err(describe_failure)?;
+        let reader_number = match reader_numbers.get(&agent_id) {
+            Some(reader_number) => *reader_number,
+            None => {
+                let reader_number = number_of_a_reader(connection, session_id, &agent_id)?;
+                reader_numbers.insert(agent_id, reader_number);
+                reader_number
+            }
+        };
         texts_entering.push(TextEntering {
             at_ms,
             is_a_tool_result,
             tool_call_id: row.get(0).map_err(describe_failure)?,
             reader: Reader {
-                agent_number,
-                context_number: context_number.unsigned_abs() as u32,
+                reader_number,
+                context_number: row.get(2).map_err(describe_failure)?,
             },
             record_id,
         });
     }
-    texts_entering.sort_by(|first, second| {
-        (first.at_ms, first.is_a_tool_result, &first.tool_call_id).cmp(&(
-            second.at_ms,
-            second.is_a_tool_result,
-            &second.tool_call_id,
-        ))
-    });
     Ok(texts_entering)
 }
 
@@ -296,24 +503,34 @@ fn after_a_line_number<'line>(
         .map(str::trim)
 }
 
-fn key_of(hashed: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hashed.hash(&mut hasher);
-    hasher.finish()
+fn key_of_a_line(line: &str) -> i64 {
+    first_eight_bytes(&blake3::hash(line.as_bytes()))
 }
 
-fn write_rereads(
+fn key_of_a_passage(line_key_before: i64, line_key: i64) -> i64 {
+    let mut both_keys = [0; 16];
+    both_keys[..8].copy_from_slice(&line_key_before.to_le_bytes());
+    both_keys[8..].copy_from_slice(&line_key.to_le_bytes());
+    first_eight_bytes(&blake3::keyed_hash(PASSAGE_HASH_KEY, &both_keys))
+}
+
+fn first_eight_bytes(digest: &blake3::Hash) -> i64 {
+    let mut first_bytes = [0; 8];
+    first_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    i64::from_le_bytes(first_bytes)
+}
+
+fn write_reread(
     connection: &Connection,
     session_id: &str,
-    rereads: &[(String, ResultReread)],
+    tool_call_id: &str,
+    reread: &ResultReread,
 ) -> Result<(), String> {
+    let [line_still, line_earlier, line_read, line_wrote] =
+        reread.line_bytes_seen.map(|bytes| bytes as i64);
+    let [passage_still, passage_earlier, passage_read, passage_wrote] =
+        reread.passage_bytes_seen.map(|bytes| bytes as i64);
     connection
-        .execute(
-            "DELETE FROM result_reread WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(describe_failure)?;
-    let mut insert_reread = connection
         .prepare_cached(
             "INSERT INTO result_reread (tool_call_id, session_id, text_bytes,
              line_bytes_still_in_context, line_bytes_from_an_earlier_context,
@@ -322,25 +539,23 @@ fn write_rereads(
              passage_bytes_another_agent_read, passage_bytes_another_agent_wrote)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(tool_call_id) DO NOTHING",
         )
-        .map_err(describe_failure)?;
-    for (tool_call_id, reread) in rereads {
-        insert_reread
-            .execute(params![
+        .and_then(|mut statement| {
+            statement.execute(params![
                 tool_call_id,
                 session_id,
                 reread.text_bytes as i64,
-                reread.line_bytes_seen[SeenBefore::StillInContext as usize] as i64,
-                reread.line_bytes_seen[SeenBefore::InAnEarlierContext as usize] as i64,
-                reread.line_bytes_seen[SeenBefore::ReadByAnotherAgent as usize] as i64,
-                reread.line_bytes_seen[SeenBefore::WrittenByAnotherAgent as usize] as i64,
-                reread.passage_bytes_seen[SeenBefore::StillInContext as usize] as i64,
-                reread.passage_bytes_seen[SeenBefore::InAnEarlierContext as usize] as i64,
-                reread.passage_bytes_seen[SeenBefore::ReadByAnotherAgent as usize] as i64,
-                reread.passage_bytes_seen[SeenBefore::WrittenByAnotherAgent as usize] as i64,
+                line_still,
+                line_earlier,
+                line_read,
+                line_wrote,
+                passage_still,
+                passage_earlier,
+                passage_read,
+                passage_wrote
             ])
-            .map_err(describe_failure)?;
-    }
-    Ok(())
+        })
+        .map(|_| ())
+        .map_err(describe_failure)
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {

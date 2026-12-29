@@ -6,7 +6,7 @@ Every request sends the whole context again, so a piece of content costs tokens 
 
 A piece is a tool result, a tool call the model wrote, model thinking, a model reply, a message to the agent, something the harness attached, a compaction summary, or what a context starts with before any of those.
 
-The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their estimated tokens, and pieces recorded before a context's first request are sized from the same estimate, so those two splits are estimates. A piece's estimated tokens are its pictures' tokens, counted from their pixels as below, plus its text bytes times the tokens per text byte the agent measured: over every round where something other than the model entered, the growth left once the pictures' tokens are taken out, over the text bytes that entered. A tool result read before reeve measured pictures has no picture measures, and its whole size in bytes, pictures included as base64 text, counts as text.
+The size of a piece is how much the context grew when it entered. What the model wrote enters at its exact output tokens. Pieces that enter in the same round share the rest of that round's growth by their estimated tokens, and pieces recorded before a context's first request are sized from the same estimate, so those two splits are estimates. A piece's estimated tokens are its pictures' tokens, counted from their pixels as below, plus its text bytes times the tokens per text byte the agent measured: over every round where something other than the model entered, the growth left once the pictures' tokens are taken out, over the text bytes that entered. A context uses the rounds up to its own end, so its split does not change after the compaction that ends it. A tool result read before reeve measured pictures has no picture measures, and its whole size in bytes, pictures included as base64 text, counts as text.
 
 Bash is broken down by the programs its calls ran. Reeve reads each Bash command and names the program that starts each pipeline, with its subcommand for programs such as git and cargo, so `cd repo && git log | head` is `git log`. It follows a variable or shell function the same command defined, and leaves out words that run no program, such as `cd` and `export`. A call that ran several programs is split among them in proportion to what each returns when it runs alone in that session, so those figures are estimates.
 
@@ -53,6 +53,11 @@ A store from an older layout is set aside beside the new one, as `reeve.sqlite.l
 | `attribution_check` | agent, with its token totals beside what was charged to pieces |
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
+| `accounted_so_far` | agent with a compaction, with its totals up to its last compaction |
+| `seen_text` | line of text, or line with the one before it, that an agent read or wrote, as a digest |
+| `active_minute` | minute in which an agent wrote a line |
+
+After new lines, reeve works out an agent's tokens from its last compaction on, and compares only the tool results it has not compared yet, in the order it reads them. A line that turns up before the last compaction makes it work the agent out from the start. `agent_to_settle`, `agent_to_account` and `launch_to_link` list the work that waits.
 
 `message_search` is a full-text index of the messages. `tool_result(tool_call_id)` in a query gives the text a tool returned. These two questions list every agent under a session, and search what was said:
 

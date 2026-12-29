@@ -17,7 +17,7 @@ use reeve::kept_lines_check::check_kept_lines;
 use reeve::parse_run::{make_the_tables_again, read_new_transcript_lines};
 use reeve::query::ask;
 use reeve::serve::Site;
-use reeve::store::Store;
+use reeve::store::{OpenedStore, Store};
 use reeve::writing_turn::WritingTurn;
 
 const BYTES_PER_MEGABYTE: f64 = 1_048_576.0;
@@ -172,8 +172,9 @@ fn run_parse(
         print_to_standard_output("the farm is on and reads new lines by itself\n");
         return Ok(ExitCode::SUCCESS);
     };
-    let store = open_store(store_path)?;
-    if rebuild {
+    let opened = open_store(store_path)?;
+    let store = opened.store;
+    if rebuild || opened.must_make_its_tables_again {
         let made_again = make_the_tables_again(&store)?;
         print_to_standard_output(&format!(
             "made every table again from the lines the store keeps: {}\n",
@@ -208,7 +209,7 @@ fn run_serve(
     requested_paths: Vec<PathBuf>,
     port: u16,
 ) -> Result<ExitCode, String> {
-    let store = open_store(store_path)?;
+    let store = open_store_with_its_tables(store_path)?;
     let transcript_paths = transcript_paths_or_watched_folders(&store, requested_paths)?;
     read_new_lines_unless_the_farm_does(store_path, &store, &transcript_paths)?;
     Site {
@@ -226,7 +227,7 @@ fn run_export(
     chart: ExportedChart,
     picture_path: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let store = open_store(store_path)?;
+    let store = open_store_with_its_tables(store_path)?;
     let transcript_paths = transcript_paths_or_watched_folders(&store, Vec::new())?;
     read_new_lines_unless_the_farm_does(store_path, &store, &transcript_paths)?;
     let picture_path = picture_path.unwrap_or_else(|| PathBuf::from(chart.picture_name()));
@@ -249,7 +250,7 @@ fn run_farm_command(store_path: &Path, command: FarmCommand) -> Result<ExitCode,
             print_to_standard_output("the farm is off, and stays off after a restart\n");
         }
         FarmCommand::Add { folder, name } => {
-            let store = open_store(store_path)?;
+            let store = open_store(store_path)?.store;
             watch_the_usual_folder_when_none_is(&store)?;
             let added = add_claude_folder(&store, &folder, name.as_deref())?;
             print_to_standard_output(&format!(
@@ -259,7 +260,7 @@ fn run_farm_command(store_path: &Path, command: FarmCommand) -> Result<ExitCode,
             ));
         }
         FarmCommand::Remove { name } => {
-            forget_claude_folder(&open_store(store_path)?, &name)?;
+            forget_claude_folder(&open_store(store_path)?.store, &name)?;
             print_to_standard_output(&format!(
                 "{name} is no longer watched, and what was read from it stays\n"
             ));
@@ -300,7 +301,7 @@ fn run_status(store_path: &Path) -> Result<ExitCode, String> {
 }
 
 fn run_check(store_path: &Path) -> Result<ExitCode, String> {
-    let check = check_kept_lines(&open_store(store_path)?)?;
+    let check = check_kept_lines(&open_store(store_path)?.store)?;
     let mut lines = format!(
         "{} transcripts compared with the store\n{} lines are the same, {} of them after a secret was removed\n{} lines differ\n",
         check.transcripts_compared,
@@ -326,7 +327,7 @@ fn run_check(store_path: &Path) -> Result<ExitCode, String> {
     })
 }
 
-fn open_store(store_path: &Path) -> Result<Store, String> {
+fn open_store(store_path: &Path) -> Result<OpenedStore, String> {
     let opened = Store::open(store_path)?;
     if let Some(older_store) = &opened.older_store_set_aside {
         print_to_standard_output(&format!(
@@ -334,7 +335,15 @@ fn open_store(store_path: &Path) -> Result<Store, String> {
             older_store.display()
         ));
     }
+    Ok(opened)
+}
+
+fn open_store_with_its_tables(store_path: &Path) -> Result<Store, String> {
+    let opened = open_store(store_path)?;
     if opened.must_make_its_tables_again {
+        let _turn = WritingTurn::take(store_path)?.ok_or(
+            "another reeve is making this store's tables again; try again in a few minutes",
+        )?;
         make_the_tables_again(&opened.store)?;
     }
     Ok(opened.store)

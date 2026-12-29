@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -9,16 +10,21 @@ use serde::{Deserialize, Serialize};
 use crate::common::claude_folders::{add_claude_folder, claude_folders};
 use crate::common::default_places::{path_under_home, usual_store_path};
 use crate::common::parse_run::{
-    account_for, keep_new_lines, link_launches_and_settle, make_the_tables_again,
-    read_new_transcript_lines, settle, AgentWithNewLines, ParseRun,
+    account_for, keep_new_lines, make_the_tables_again, read_every_run_file,
+    read_new_transcript_lines, settle, ParseRun,
 };
-use crate::common::store::Store;
-use crate::common::transcript_files::{transcript_files_under, TranscriptFile};
+use crate::common::store::{AwaitingAccounting, Store};
+use crate::common::transcript_files::{
+    transcript_files_at, transcript_files_under, TranscriptFile,
+};
+use crate::common::transcript_watch::TranscriptWatch;
 use crate::common::writing_turn::{beside_the_store, WritingTurn};
 use crate::sys::{is_set_to_run, run_from_now_on, stop_running, BackgroundJob};
 
 const CLAUDE_FOLDER_WATCHED_FROM_THE_START: &str = ".claude";
 const TIME_BETWEEN_LOOKS: Duration = Duration::from_secs(2);
+const TIME_BETWEEN_FULL_LOOKS: Duration = Duration::from_secs(5 * 60);
+const MOST_FILES_CHECKED_AT_EVERY_LOOK: usize = 10;
 const TIME_BETWEEN_NOTES: Duration = Duration::from_secs(10);
 const TIME_BETWEEN_SETTLINGS: Duration = Duration::from_secs(10);
 const QUIET_BEFORE_ACCOUNTING: Duration = Duration::from_secs(60);
@@ -115,14 +121,17 @@ pub fn run_farm(store_path: &Path) -> Result<(), String> {
     let mut farm = Farm {
         store: &opened.store,
         store_path,
+        watch: TranscriptWatch::default(),
         lengths_read: HashMap::new(),
+        newest_files: VecDeque::new(),
         waiting: HashMap::new(),
-        grown_since_settling: Vec::new(),
-        holds_a_new_file: true,
+        must_settle: true,
+        last_full_look: None,
         last_settling: None,
         last_note: None,
         last_failure: None,
     };
+    farm.go_by_what_the_store_holds()?;
     while !stop_request_path.exists() {
         farm.look()?;
         thread::sleep(TIME_BETWEEN_LOOKS);
@@ -160,49 +169,60 @@ fn holds_every_line_of(store_path: &Path, transcript: &Path) -> Result<bool, Str
     let length = fs::metadata(transcript)
         .map_err(|error| format!("{} cannot be measured: {error}", transcript.display()))?
         .len();
-    let bytes_read = Store::open(store_path)?.store.bytes_read_by_path()?;
-    Ok(bytes_read
-        .get(&transcript.display().to_string())
-        .is_some_and(|bytes_read| *bytes_read >= length))
+    let bytes_read = Store::open(store_path)?
+        .store
+        .bytes_read_of(&transcript.display().to_string())?;
+    Ok(bytes_read.is_some_and(|bytes_read| bytes_read >= length))
 }
 
 struct Farm<'farm> {
     store: &'farm Store,
     store_path: &'farm Path,
+    watch: TranscriptWatch,
     lengths_read: HashMap<PathBuf, u64>,
+    newest_files: VecDeque<PathBuf>,
     waiting: HashMap<String, WaitingForAccounting>,
-    grown_since_settling: Vec<AgentWithNewLines>,
-    holds_a_new_file: bool,
+    must_settle: bool,
+    last_full_look: Option<Instant>,
     last_settling: Option<Instant>,
     last_note: Option<Instant>,
     last_failure: Option<Instant>,
 }
 
 impl Farm<'_> {
+    fn go_by_what_the_store_holds(&mut self) -> Result<(), String> {
+        self.lengths_read = self
+            .store
+            .bytes_read_by_path()?
+            .into_iter()
+            .map(|(path, bytes_read)| (PathBuf::from(path), bytes_read))
+            .collect();
+        self.last_full_look = None;
+        let now = Instant::now();
+        for agent in self.store.agents_awaiting_accounting()? {
+            self.await_accounting(agent, now);
+        }
+        Ok(())
+    }
+
     fn look(&mut self) -> Result<(), String> {
         if self
             .last_failure
             .is_some_and(|failure| failure.elapsed() >= TIME_BEFORE_A_FAILED_FILE_IS_TRIED_AGAIN)
         {
-            self.lengths_read.clear();
+            self.go_by_what_the_store_holds()?;
+            self.must_settle = true;
             self.last_failure = None;
         }
         let mut run = ParseRun::default();
-        let grown_files = self.files_that_grew()?;
+        let grown_files = self.files_that_grew(&mut run)?;
         if !grown_files.is_empty() {
             let agents = keep_new_lines(self.store, &grown_files, &mut run)?;
             let now = Instant::now();
             for agent in agents {
-                self.waiting
-                    .entry(agent.agent_id.clone())
-                    .and_modify(|waiting| waiting.last_growth = now)
-                    .or_insert_with(|| WaitingForAccounting {
-                        session_id: agent.session_id.clone(),
-                        since: now,
-                        last_growth: now,
-                    });
-                self.grown_since_settling.push(agent);
+                self.await_accounting(agent, now);
             }
+            self.must_settle = true;
         }
         self.settle_when_due(&mut run);
         self.account_when_due(&mut run);
@@ -213,73 +233,93 @@ impl Farm<'_> {
         Ok(())
     }
 
-    fn files_that_grew(&mut self) -> Result<Vec<TranscriptFile>, String> {
+    fn await_accounting(&mut self, agent: AwaitingAccounting, now: Instant) {
+        self.waiting
+            .entry(agent.agent_id)
+            .and_modify(|waiting| waiting.last_growth = now)
+            .or_insert(WaitingForAccounting {
+                session_id: agent.session_id,
+                since: now,
+                last_growth: now,
+            });
+    }
+
+    fn files_that_grew(&mut self, run: &mut ParseRun) -> Result<Vec<TranscriptFile>, String> {
         let folders: Vec<PathBuf> = claude_folders(self.store)?
             .into_iter()
             .map(|folder| folder.transcripts_folder)
             .filter(|folder| folder.is_dir())
             .collect();
-        let mut grown_files = Vec::new();
-        for transcript_file in transcript_files_under(&folders)? {
-            let Ok(length) = fs::metadata(&transcript_file.path).map(|metadata| metadata.len())
-            else {
-                continue;
-            };
-            match self
-                .lengths_read
-                .insert(transcript_file.path.clone(), length)
-            {
-                Some(length_read) if length_read == length => {}
-                Some(_) => grown_files.push(transcript_file),
-                None => {
-                    self.holds_a_new_file = true;
-                    grown_files.push(transcript_file);
-                }
-            }
+        let changes = self.watch.changes_in(&folders);
+        let must_look_everywhere = changes.some_may_be_missing
+            || self
+                .last_full_look
+                .is_none_or(|full_look| full_look.elapsed() >= TIME_BETWEEN_FULL_LOOKS);
+        if must_look_everywhere {
+            read_every_run_file(self.store, run);
+            self.must_settle = true;
+            self.last_full_look = Some(Instant::now());
+            let every_file = transcript_files_under(&folders)?;
+            self.newest_files = newest_of(&every_file);
+            return Ok(self.those_that_grew(every_file));
         }
+        let files_to_check: BTreeMap<PathBuf, TranscriptFile> = changes
+            .paths
+            .iter()
+            .chain(&self.newest_files)
+            .flat_map(|path| transcript_files_at(path))
+            .map(|transcript_file| (transcript_file.path.clone(), transcript_file))
+            .collect();
+        let grown_files = self.those_that_grew(files_to_check.into_values().collect());
+        for grown_file in &grown_files {
+            self.newest_files.retain(|path| *path != grown_file.path);
+            self.newest_files.push_front(grown_file.path.clone());
+        }
+        self.newest_files.truncate(MOST_FILES_CHECKED_AT_EVERY_LOOK);
         Ok(grown_files)
+    }
+
+    fn those_that_grew(&mut self, transcript_files: Vec<TranscriptFile>) -> Vec<TranscriptFile> {
+        transcript_files
+            .into_iter()
+            .filter(|transcript_file| {
+                fs::metadata(&transcript_file.path).is_ok_and(|metadata| {
+                    self.lengths_read
+                        .insert(transcript_file.path.clone(), metadata.len())
+                        != Some(metadata.len())
+                })
+            })
+            .collect()
     }
 
     fn settle_when_due(&mut self, run: &mut ParseRun) {
         let is_due = self
             .last_settling
             .is_none_or(|settling| settling.elapsed() >= TIME_BETWEEN_SETTLINGS);
-        if self.grown_since_settling.is_empty() || !is_due {
-            return;
+        if self.must_settle && is_due {
+            settle(self.store, run);
+            self.must_settle = false;
+            self.last_settling = Some(Instant::now());
         }
-        let grown = std::mem::take(&mut self.grown_since_settling);
-        if std::mem::take(&mut self.holds_a_new_file) {
-            link_launches_and_settle(self.store, &grown, run);
-        } else {
-            settle(self.store, &grown, run);
-        }
-        self.last_settling = Some(Instant::now());
     }
 
     fn account_when_due(&mut self, run: &mut ParseRun) {
-        let due: HashSet<String> = self
-            .waiting
-            .iter()
-            .filter(|(_, waiting)| {
-                waiting.last_growth.elapsed() >= QUIET_BEFORE_ACCOUNTING
-                    || waiting.since.elapsed() >= LONGEST_WITHOUT_ACCOUNTING
-            })
-            .map(|(agent_id, _)| agent_id.clone())
-            .collect();
-        if due.is_empty() {
-            return;
-        }
-        let agents: Vec<AgentWithNewLines> = due
+        let (due, still_waiting) =
+            std::mem::take(&mut self.waiting)
+                .into_iter()
+                .partition(|(_, waiting)| {
+                    waiting.last_growth.elapsed() >= QUIET_BEFORE_ACCOUNTING
+                        || waiting.since.elapsed() >= LONGEST_WITHOUT_ACCOUNTING
+                });
+        self.waiting = still_waiting;
+        let agents = due
             .into_iter()
-            .filter_map(|agent_id| {
-                let waiting = self.waiting.remove(&agent_id)?;
-                Some(AgentWithNewLines {
-                    session_id: waiting.session_id,
-                    agent_id,
-                })
+            .map(|(agent_id, waiting)| AwaitingAccounting {
+                session_id: waiting.session_id,
+                agent_id,
             })
             .collect();
-        account_for(self.store, &agents, run);
+        account_for(self.store, agents, run);
     }
 
     fn leave_a_note(&mut self) {
@@ -298,6 +338,22 @@ impl Farm<'_> {
         }
         self.last_note = Some(Instant::now());
     }
+}
+
+fn newest_of(transcript_files: &[TranscriptFile]) -> VecDeque<PathBuf> {
+    let mut paths_by_age: Vec<(Reverse<SystemTime>, &PathBuf)> = transcript_files
+        .iter()
+        .filter_map(|transcript_file| {
+            let changed_at = fs::metadata(&transcript_file.path).ok()?.modified().ok()?;
+            Some((Reverse(changed_at), &transcript_file.path))
+        })
+        .collect();
+    paths_by_age.sort_unstable();
+    paths_by_age
+        .into_iter()
+        .take(MOST_FILES_CHECKED_AT_EVERY_LOOK)
+        .map(|(_, path)| path.clone())
+        .collect()
 }
 
 pub fn farm_status(store_path: &Path) -> Result<FarmStatus, String> {

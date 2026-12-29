@@ -18,32 +18,56 @@ struct AskedLaunch {
     description: Option<String>,
 }
 
-pub fn link_launches_through_squire_runs(
-    store: &Store,
-    squire_runs_folder: &Path,
-) -> Result<u64, String> {
+pub fn record_every_squire_run(store: &Store, squire_runs_folder: &Path) -> Result<(), String> {
     let Ok(run_folders) = fs::read_dir(squire_runs_folder) else {
-        return Ok(0);
+        return Ok(());
     };
-    store.begin()?;
-    match record_runs_and_link_launches(store, run_folders) {
-        Ok(launches_linked) => {
-            store.commit()?;
-            Ok(launches_linked)
+    let known_runs = store.squire_runs_known()?;
+    let new_runs = run_folders
+        .filter_map(Result::ok)
+        .filter_map(|run_folder| run_folder.file_name().to_str().map(str::to_owned))
+        .filter(|session_id| !known_runs.contains(session_id))
+        .collect();
+    in_one_transaction(store, || record_runs(store, squire_runs_folder, new_runs))
+}
+
+pub fn link_new_launches(store: &Store, squire_runs_folder: &Path) -> Result<(), String> {
+    in_one_transaction(store, || {
+        let sessions = store.changed_sessions_without_a_squire_run()?;
+        record_runs(store, squire_runs_folder, sessions)?;
+        for launch in store.launches_to_link()? {
+            if let Some(launched_session_id) = store.earliest_unclaimed_squire_run_after(&launch)? {
+                store.record_launched_session(&launch.tool_call_id, &launched_session_id)?;
+            }
         }
-        Err(store_failure) => {
+        store.forget_the_launches_to_link()
+    })
+}
+
+fn in_one_transaction(
+    store: &Store,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    store.begin()?;
+    match change() {
+        Ok(()) => store.commit(),
+        Err(failure) => {
             store.roll_back();
-            Err(store_failure)
+            Err(failure)
         }
     }
 }
 
-fn record_runs_and_link_launches(store: &Store, run_folders: fs::ReadDir) -> Result<u64, String> {
-    for run_folder in run_folders.filter_map(Result::ok) {
-        let Some(session_id) = run_folder.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(asked) = fs::read(run_folder.path().join(WHAT_SQUIRE_WAS_ASKED_FILE))
+fn record_runs(
+    store: &Store,
+    squire_runs_folder: &Path,
+    session_ids: Vec<String>,
+) -> Result<(), String> {
+    for session_id in session_ids {
+        let what_was_asked = squire_runs_folder
+            .join(&session_id)
+            .join(WHAT_SQUIRE_WAS_ASKED_FILE);
+        let Some(asked) = fs::read(what_was_asked)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<WhatSquireWasAsked>(&bytes).ok())
             .and_then(|what_was_asked| what_was_asked.asked)
@@ -56,12 +80,5 @@ fn record_runs_and_link_launches(store: &Store, run_folders: fs::ReadDir) -> Res
             description: asked.description.as_deref(),
         })?;
     }
-    let mut launches_linked = 0;
-    for launch in store.first_launches_without_their_agent()? {
-        if let Some(launched_session_id) = store.earliest_unclaimed_squire_run_after(&launch)? {
-            store.record_launched_session(&launch.tool_call_id, &launched_session_id)?;
-            launches_linked += 1;
-        }
-    }
-    Ok(launches_linked)
+    Ok(())
 }

@@ -485,3 +485,47 @@ fn the_farm_reads_lines_as_they_are_written() {
     );
     assert!(home.reeve_says(&["check"]).contains("0 lines differ"));
 }
+
+#[test]
+fn the_farm_finds_a_session_in_a_folder_made_while_it_runs() {
+    let home = Home::new("new-folder");
+    a_session_that_launched_an_agent(&home);
+    home.reeve_says(&["parse"]);
+    let farm = StoppedWhenDropped(
+        home.command(&["farm", "run"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let arrived = |text: &str| {
+        let started = Instant::now();
+        let question = format!("SELECT COUNT(*) AS arrived FROM message WHERE text = '{text}'");
+        while home.ask(&question)[0]["arrived"] != 1 {
+            assert!(started.elapsed() < LONGEST_WAIT, "{text} never came");
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    append(
+        &home.transcript(".claude", MAIN_SESSION),
+        &[typed("u7", 42, "the farm is looking")],
+    );
+    arrived("the farm is looking");
+    let new_project = home.folder.join(".claude/projects/another");
+    fs::create_dir_all(&new_project).unwrap();
+    let new_session = "44444444-4444-4444-8444-444444444444";
+    append(
+        &new_project.join(format!("{new_session}.jsonl")),
+        &[
+            typed("n1", 43, "a new session"),
+            answered("n2", 44, json!([{"type": "text", "text": "Hello."}])),
+        ],
+    );
+    arrived("a new session");
+    drop(farm);
+    let accounted = format!(
+        "SELECT COUNT(*) AS accounted FROM attribution_check WHERE agent_id = '{new_session}'"
+    );
+    assert_eq!(home.ask(&accounted), json!([{"accounted": 0}]));
+    home.reeve_says(&["parse"]);
+    assert_eq!(home.ask(&accounted), json!([{"accounted": 1}]));
+}
