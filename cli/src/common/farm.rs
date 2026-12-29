@@ -22,7 +22,8 @@ use crate::common::writing_turn::{beside_the_store, WritingTurn};
 use crate::sys::{is_set_to_run, run_from_now_on, stop_running, BackgroundJob};
 
 const CLAUDE_FOLDER_WATCHED_FROM_THE_START: &str = ".claude";
-const TIME_BETWEEN_LOOKS: Duration = Duration::from_secs(2);
+const TIME_BETWEEN_LOOKS: Duration = Duration::from_secs(10);
+const TIME_BETWEEN_CHECKS_FOR_A_STOP: Duration = Duration::from_secs(2);
 const TIME_BETWEEN_FULL_LOOKS: Duration = Duration::from_secs(5 * 60);
 const MOST_FILES_CHECKED_AT_EVERY_LOOK: usize = 10;
 const TIME_BETWEEN_NOTES: Duration = Duration::from_secs(10);
@@ -134,7 +135,10 @@ pub fn run_farm(store_path: &Path) -> Result<(), String> {
     farm.go_by_what_the_store_holds()?;
     while !stop_request_path.exists() {
         farm.look()?;
-        thread::sleep(TIME_BETWEEN_LOOKS);
+        let looked = Instant::now();
+        while looked.elapsed() < TIME_BETWEEN_LOOKS && !stop_request_path.exists() {
+            thread::sleep(TIME_BETWEEN_CHECKS_FOR_A_STOP);
+        }
     }
     Ok(())
 }
