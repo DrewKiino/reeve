@@ -529,3 +529,21 @@ fn the_farm_finds_a_session_in_a_folder_made_while_it_runs() {
     home.reeve_says(&["parse"]);
     assert_eq!(home.ask(&accounted), json!([{"accounted": 1}]));
 }
+
+#[test]
+fn lines_added_while_the_check_runs_are_not_differences() {
+    let home = Home::new("check-while-writing");
+    a_session_that_launched_an_agent(&home);
+    home.reeve_says(&["parse"]);
+    let store = rusqlite::Connection::open(home.folder.join(".reeve/reeve.sqlite")).unwrap();
+    let transcripts_with_lines_past_the_length_noted = store
+        .execute(
+            "UPDATE transcript_file SET bytes_read = (
+                 SELECT MAX(byte_offset) FROM transcript_line
+                 WHERE transcript_line.transcript_file_id = transcript_file.transcript_file_id)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(transcripts_with_lines_past_the_length_noted, 2);
+    assert!(home.reeve_says(&["check"]).contains("0 lines differ"));
+}

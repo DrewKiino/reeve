@@ -29,10 +29,12 @@ pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
             continue;
         };
         check.transcripts_compared += 1;
-        let kept = store.records_by_byte_offset(transcript_file_id)?;
+        let length_when_the_check_began = bytes_read.get(&path).copied().unwrap_or(0);
+        let mut kept = store.records_by_byte_offset(transcript_file_id)?;
+        kept.retain(|byte_offset, _| *byte_offset < length_when_the_check_began);
         let mut lines_met = 0;
         let mut byte_offset = 0_u64;
-        let mut reader = BufReader::new(file.take(bytes_read.get(&path).copied().unwrap_or(0)));
+        let mut reader = BufReader::new(file.take(length_when_the_check_began));
         let mut line = Vec::new();
         loop {
             line.clear();
