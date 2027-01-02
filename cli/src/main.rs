@@ -8,17 +8,17 @@ use clap::{Parser, Subcommand, ValueEnum};
 use reeve::accounts::Accounts;
 use reeve::chart_picture::save_tokens_per_agent_picture;
 use reeve::claude_folders::{add_claude_folder, claude_folders, forget_claude_folder};
-use reeve::default_places::usual_store_path;
+use reeve::database::{Database, OpenedDatabase};
+use reeve::default_paths::default_database_path;
 use reeve::farm::{
-    farm_log, farm_status, milliseconds_since_1970, run_farm, start_farm, stop_farm,
-    watch_the_usual_folder_when_none_is,
+    ensure_default_folder_watched, farm_log, farm_status, milliseconds_since_1970, run_farm,
+    start_farm, stop_farm,
 };
-use reeve::kept_lines_check::check_kept_lines;
-use reeve::parse_run::{make_the_tables_again, read_new_transcript_lines};
+use reeve::parse_run::{read_new_transcript_lines, rebuild_derived_tables};
 use reeve::query::ask;
 use reeve::serve::Site;
-use reeve::store::{OpenedStore, Store};
-use reeve::writing_turn::WritingTurn;
+use reeve::verify::verify_raw_lines;
+use reeve::write_lock::WriteLock;
 
 const BYTES_PER_MEGABYTE: f64 = 1_048_576.0;
 const DEFAULT_SITE_PORT: u16 = 7333;
@@ -32,11 +32,12 @@ const DEFAULT_SITE_PORT: u16 = 7333;
 struct Reeve {
     #[arg(
         long,
+        alias = "store",
         global = true,
         value_name = "FILE",
-        help = "the SQLite file reeve keeps, ~/.reeve/reeve.sqlite when left out"
+        help = "the SQLite database file, ~/.reeve/reeve.sqlite when left out"
     )]
-    store: Option<PathBuf>,
+    database: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -52,17 +53,17 @@ enum Command {
         about = "show whether the farm is on, the folders it watches and how far behind it is"
     )]
     Status,
-    #[command(about = "ask the store a question in SQL, without changing it")]
+    #[command(about = "run a read-only SQL query")]
     Query {
         #[arg(value_name = "SQL")]
         question: String,
         #[arg(long, help = "answer as a JSON array of rows")]
         json: bool,
     },
-    #[command(about = "rebuild every transcript from the store and compare it with the file")]
+    #[command(about = "rebuild every transcript from the database and compare it with the file")]
     Check,
     #[command(
-        about = "read transcripts into the store, each file from where the last parse of it stopped"
+        about = "read transcripts into the database, each file from where the last parse of it stopped"
     )]
     Parse {
         #[arg(
@@ -72,7 +73,7 @@ enum Command {
         paths: Vec<PathBuf>,
         #[arg(
             long,
-            help = "first make every table again from the lines the store keeps"
+            help = "first rebuild every table from the stored transcript lines"
         )]
         rebuild: bool,
     },
@@ -138,22 +139,23 @@ impl ExportedChart {
 
 fn main() -> ExitCode {
     let reeve = Reeve::parse();
-    let outcome = store_path_or_default(reeve.store).and_then(|store_path| match reeve.command {
-        Command::Farm { command } => run_farm_command(&store_path, command),
-        Command::Status => run_status(&store_path),
-        Command::Query { question, json } => ask(&store_path, &question).map(|answer| {
-            print_to_standard_output(&if json {
-                answer.as_json()
-            } else {
-                answer.as_lines()
-            });
-            ExitCode::SUCCESS
-        }),
-        Command::Check => run_check(&store_path),
-        Command::Parse { paths, rebuild } => run_parse(&store_path, paths, rebuild),
-        Command::Serve { paths, port } => run_serve(&store_path, paths, port),
-        Command::Export { chart, out } => run_export(&store_path, chart, out),
-    });
+    let outcome =
+        database_path_or_default(reeve.database).and_then(|database_path| match reeve.command {
+            Command::Farm { command } => run_farm_command(&database_path, command),
+            Command::Status => run_status(&database_path),
+            Command::Query { question, json } => ask(&database_path, &question).map(|answer| {
+                print_to_standard_output(&if json {
+                    answer.as_json()
+                } else {
+                    answer.as_lines()
+                });
+                ExitCode::SUCCESS
+            }),
+            Command::Check => run_check(&database_path),
+            Command::Parse { paths, rebuild } => run_parse(&database_path, paths, rebuild),
+            Command::Serve { paths, port } => run_serve(&database_path, paths, port),
+            Command::Export { chart, out } => run_export(&database_path, chart, out),
+        });
     match outcome {
         Ok(exit_code) => exit_code,
         Err(failure) => {
@@ -164,26 +166,26 @@ fn main() -> ExitCode {
 }
 
 fn run_parse(
-    store_path: &Path,
+    database_path: &Path,
     requested_paths: Vec<PathBuf>,
     rebuild: bool,
 ) -> Result<ExitCode, String> {
-    let Some(_turn) = WritingTurn::take(store_path)? else {
+    let Some(_lock) = WriteLock::take(database_path)? else {
         print_to_standard_output("the farm is on and reads new lines by itself\n");
         return Ok(ExitCode::SUCCESS);
     };
-    let opened = open_store(store_path)?;
-    let store = opened.store;
-    if rebuild || opened.must_make_its_tables_again {
-        let made_again = make_the_tables_again(&store)?;
+    let opened = open_database(database_path)?;
+    let database = opened.database;
+    if rebuild || opened.needs_rebuild {
+        let rebuild_run = rebuild_derived_tables(&database)?;
         print_to_standard_output(&format!(
-            "made every table again from the lines the store keeps: {}\n",
-            made_again.headline()
+            "rebuilt every table from the stored transcript lines: {}\n",
+            rebuild_run.headline()
         ));
     }
-    let transcript_paths = transcript_paths_or_watched_folders(&store, requested_paths)?;
-    let parse_run = read_new_transcript_lines(&store, &transcript_paths)?;
-    print_to_standard_output(&parse_run.describe(&store, store_path)?);
+    let transcript_paths = transcript_paths_or_watched_folders(&database, requested_paths)?;
+    let parse_run = read_new_transcript_lines(&database, &transcript_paths)?;
+    print_to_standard_output(&parse_run.describe(&database, database_path)?);
     Ok(if parse_run.files_that_failed == 0 {
         ExitCode::SUCCESS
     } else {
@@ -191,13 +193,13 @@ fn run_parse(
     })
 }
 
-fn read_new_lines_unless_the_farm_does(
-    store_path: &Path,
-    store: &Store,
+fn ingest_unless_farm_running(
+    database_path: &Path,
+    database: &Database,
     transcript_paths: &[PathBuf],
 ) -> Result<(), String> {
-    let headline = match WritingTurn::take(store_path)? {
-        Some(_turn) => read_new_transcript_lines(store, transcript_paths)?.headline(),
+    let headline = match WriteLock::take(database_path)? {
+        Some(_lock) => read_new_transcript_lines(database, transcript_paths)?.headline(),
         None => "the farm is on and reads new lines by itself".to_owned(),
     };
     print_to_standard_output(&format!("{headline}\n"));
@@ -205,16 +207,16 @@ fn read_new_lines_unless_the_farm_does(
 }
 
 fn run_serve(
-    store_path: &Path,
+    database_path: &Path,
     requested_paths: Vec<PathBuf>,
     port: u16,
 ) -> Result<ExitCode, String> {
-    let store = open_store_with_its_tables(store_path)?;
-    let transcript_paths = transcript_paths_or_watched_folders(&store, requested_paths)?;
-    read_new_lines_unless_the_farm_does(store_path, &store, &transcript_paths)?;
+    let database = open_and_rebuild_if_needed(database_path)?;
+    let transcript_paths = transcript_paths_or_watched_folders(&database, requested_paths)?;
+    ingest_unless_farm_running(database_path, &database, &transcript_paths)?;
     Site {
-        store: &store,
-        store_path,
+        database: &database,
+        database_path,
         transcript_paths: &transcript_paths,
         port,
     }
@@ -223,15 +225,15 @@ fn run_serve(
 }
 
 fn run_export(
-    store_path: &Path,
+    database_path: &Path,
     chart: ExportedChart,
     picture_path: Option<PathBuf>,
 ) -> Result<ExitCode, String> {
-    let store = open_store_with_its_tables(store_path)?;
-    let transcript_paths = transcript_paths_or_watched_folders(&store, Vec::new())?;
-    read_new_lines_unless_the_farm_does(store_path, &store, &transcript_paths)?;
+    let database = open_and_rebuild_if_needed(database_path)?;
+    let transcript_paths = transcript_paths_or_watched_folders(&database, Vec::new())?;
+    ingest_unless_farm_running(database_path, &database, &transcript_paths)?;
     let picture_path = picture_path.unwrap_or_else(|| PathBuf::from(chart.picture_name()));
-    let agent_runs = Accounts::open(store_path)?.agent_runs()?;
+    let agent_runs = Accounts::open(database_path)?.agent_runs()?;
     match chart {
         ExportedChart::TokensPerAgent => save_tokens_per_agent_picture(&agent_runs, &picture_path)?,
     }
@@ -239,20 +241,20 @@ fn run_export(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_farm_command(store_path: &Path, command: FarmCommand) -> Result<ExitCode, String> {
+fn run_farm_command(database_path: &Path, command: FarmCommand) -> Result<ExitCode, String> {
     match command {
         FarmCommand::Start => {
-            start_farm(store_path)?;
+            start_farm(database_path)?;
             print_to_standard_output("the farm is on, and starts again after a restart\n");
         }
         FarmCommand::Stop => {
-            stop_farm(store_path)?;
+            stop_farm(database_path)?;
             print_to_standard_output("the farm is off, and stays off after a restart\n");
         }
         FarmCommand::Add { folder, name } => {
-            let store = open_store(store_path)?.store;
-            watch_the_usual_folder_when_none_is(&store)?;
-            let added = add_claude_folder(&store, &folder, name.as_deref())?;
+            let database = open_database(database_path)?.database;
+            ensure_default_folder_watched(&database)?;
+            let added = add_claude_folder(&database, &folder, name.as_deref())?;
             print_to_standard_output(&format!(
                 "{} is watched as {}\n",
                 added.transcripts_folder.display(),
@@ -260,32 +262,32 @@ fn run_farm_command(store_path: &Path, command: FarmCommand) -> Result<ExitCode,
             ));
         }
         FarmCommand::Remove { name } => {
-            forget_claude_folder(&open_store(store_path)?.store, &name)?;
+            forget_claude_folder(&open_database(database_path)?.database, &name)?;
             print_to_standard_output(&format!(
                 "{name} is no longer watched, and what was read from it stays\n"
             ));
         }
-        FarmCommand::Run => run_farm(store_path)?,
+        FarmCommand::Run => run_farm(database_path)?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_status(store_path: &Path) -> Result<ExitCode, String> {
-    let status = farm_status(store_path)?;
-    let mut lines = match (status.is_set_to_run, status.is_running) {
+fn run_status(database_path: &Path) -> Result<ExitCode, String> {
+    let status = farm_status(database_path)?;
+    let mut lines = match (status.is_installed, status.is_running) {
         (true, true) => "farm: on\n".to_owned(),
         (true, false) => format!(
             "farm: on, but not running; see {}\n",
-            farm_log(store_path).display()
+            farm_log(database_path).display()
         ),
         (false, true) => "farm: off, but another reeve is reading now\n".to_owned(),
         (false, false) => "farm: off\n".to_owned(),
     };
-    if let Some(last_look_ms) = status.last_look_ms {
-        let seconds_ago = milliseconds_since_1970().saturating_sub(last_look_ms) / 1000;
-        let _ = writeln!(lines, "last look: {seconds_ago} s ago");
+    if let Some(last_poll_ms) = status.last_poll_ms {
+        let seconds_ago = milliseconds_since_1970().saturating_sub(last_poll_ms) / 1000;
+        let _ = writeln!(lines, "last poll: {seconds_ago} s ago");
     }
-    let _ = writeln!(lines, "store: {}", store_path.display());
+    let _ = writeln!(lines, "database: {}", database_path.display());
     for folder in &status.folders {
         let _ = writeln!(
             lines,
@@ -300,10 +302,10 @@ fn run_status(store_path: &Path) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_check(store_path: &Path) -> Result<ExitCode, String> {
-    let check = check_kept_lines(&open_store(store_path)?.store)?;
+fn run_check(database_path: &Path) -> Result<ExitCode, String> {
+    let check = verify_raw_lines(&open_database(database_path)?.database)?;
     let mut lines = format!(
-        "{} transcripts compared with the store\n{} lines are the same, {} of them after a secret was removed\n{} lines differ\n",
+        "{} transcripts compared with the database\n{} lines are the same, {} of them after a secret was removed\n{} lines differ\n",
         check.transcripts_compared,
         check.lines_the_same,
         check.lines_with_a_secret_removed,
@@ -312,7 +314,7 @@ fn run_check(store_path: &Path) -> Result<ExitCode, String> {
     if check.transcripts_no_longer_on_disk > 0 {
         let _ = writeln!(
             lines,
-            "{} transcripts are only in the store now",
+            "{} transcripts are only in the database now",
             check.transcripts_no_longer_on_disk
         );
     }
@@ -327,44 +329,44 @@ fn run_check(store_path: &Path) -> Result<ExitCode, String> {
     })
 }
 
-fn open_store(store_path: &Path) -> Result<OpenedStore, String> {
-    let opened = Store::open(store_path)?;
-    if let Some(older_store) = &opened.older_store_set_aside {
+fn open_database(database_path: &Path) -> Result<OpenedDatabase, String> {
+    let opened = Database::open(database_path)?;
+    if let Some(backup) = &opened.backup_path {
         print_to_standard_output(&format!(
-            "the store held an older layout, so it was set aside as {}\n",
-            older_store.display()
+            "the database had an older schema version, so it was backed up as {}\n",
+            backup.display()
         ));
     }
     Ok(opened)
 }
 
-fn open_store_with_its_tables(store_path: &Path) -> Result<Store, String> {
-    let opened = open_store(store_path)?;
-    if opened.must_make_its_tables_again {
-        let _turn = WritingTurn::take(store_path)?.ok_or(
-            "another reeve is making this store's tables again; try again in a few minutes",
+fn open_and_rebuild_if_needed(database_path: &Path) -> Result<Database, String> {
+    let opened = open_database(database_path)?;
+    if opened.needs_rebuild {
+        let _lock = WriteLock::take(database_path)?.ok_or(
+            "another reeve is rebuilding this database's tables; try again in a few minutes",
         )?;
-        make_the_tables_again(&opened.store)?;
+        rebuild_derived_tables(&opened.database)?;
     }
-    Ok(opened.store)
+    Ok(opened.database)
 }
 
-fn store_path_or_default(store_path: Option<PathBuf>) -> Result<PathBuf, String> {
-    match store_path {
-        Some(store_path) => Ok(store_path),
-        None => usual_store_path(),
+fn database_path_or_default(database_path: Option<PathBuf>) -> Result<PathBuf, String> {
+    match database_path {
+        Some(database_path) => Ok(database_path),
+        None => default_database_path(),
     }
 }
 
 fn transcript_paths_or_watched_folders(
-    store: &Store,
+    database: &Database,
     requested_paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, String> {
     if !requested_paths.is_empty() {
         return Ok(requested_paths);
     }
-    watch_the_usual_folder_when_none_is(store)?;
-    Ok(claude_folders(store)?
+    ensure_default_folder_watched(database)?;
+    Ok(claude_folders(database)?
         .into_iter()
         .map(|folder| folder.transcripts_folder)
         .filter(|folder| folder.is_dir())

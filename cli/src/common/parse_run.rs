@@ -5,29 +5,31 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::common::agent_runs::settle_agent_runs;
+use crate::common::agent_runs::update_agent_runs;
 use crate::common::attribution::{attribute_agent, NewPieces};
 use crate::common::charkol_tasks::{read_charkol_run_files, CharkolRunFilesRead};
-use crate::common::default_places::{charkol_dev_logs_folder, squire_runs_folder};
-use crate::common::kept_lines::{has_a_dictionary, train_dictionaries, LinePacker, LineUnpacker};
+use crate::common::database::{Database, PendingAttribution};
+use crate::common::default_paths::{charkol_dev_logs_folder, squire_runs_folder};
 use crate::common::parse::{
-    parse_transcript_file, read_kept_lines_again, FileParseOutcome, RecordHandling,
+    parse_transcript_file, reparse_raw_lines, FileParseOutcome, RecordHandling,
+};
+use crate::common::raw_lines::{
+    has_a_dictionary, train_dictionaries, LineCompressor, LineDecompressor,
 };
 use crate::common::rereading::measure_rereading;
 use crate::common::secrets::without_secrets;
 use crate::common::squire_runs::{link_new_launches, record_every_squire_run};
-use crate::common::store::{AwaitingAccounting, Store};
 use crate::common::transcript_files::{transcript_files_under, TranscriptFile};
 
 const BYTES_PER_MEGABYTE: f64 = 1_048_576.0;
-const MOST_FILES_SAMPLED: usize = 60;
-const LINES_SAMPLED_FROM_A_FILE: usize = 300;
+const MAX_SAMPLED_FILES: usize = 60;
+const MAX_SAMPLED_LINES_PER_FILE: usize = 300;
 
 #[derive(Default)]
 pub struct ParseRun {
     pub transcript_file_count: u64,
     pub files_with_new_lines: u64,
-    pub files_read_again_from_their_first_line: u64,
+    pub reset_files: u64,
     pub files_that_failed: u64,
     pub bytes_added: u64,
     pub lines_added: u64,
@@ -43,7 +45,7 @@ pub struct ParseRun {
 }
 
 pub fn read_new_transcript_lines(
-    store: &Store,
+    database: &Database,
     requested_paths: &[PathBuf],
 ) -> Result<ParseRun, String> {
     let started = Instant::now();
@@ -52,30 +54,30 @@ pub fn read_new_transcript_lines(
         transcript_file_count: transcript_files.len() as u64,
         ..ParseRun::default()
     };
-    keep_new_lines(store, &transcript_files, &mut run)?;
-    settle_and_account_for_everything(store, &mut run)?;
+    ingest_new_lines(database, &transcript_files, &mut run)?;
+    update_derived_tables(database, &mut run)?;
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }
 
-pub fn keep_new_lines(
-    store: &Store,
+pub fn ingest_new_lines(
+    database: &Database,
     transcript_files: &[TranscriptFile],
     run: &mut ParseRun,
-) -> Result<Vec<AwaitingAccounting>, String> {
-    if !has_a_dictionary(store.connection())? {
-        train_dictionaries(store.connection(), sample_lines_of(transcript_files))?;
+) -> Result<Vec<PendingAttribution>, String> {
+    if !has_a_dictionary(database.connection())? {
+        train_dictionaries(database.connection(), sample_lines_of(transcript_files))?;
     }
-    let mut line_packer = LinePacker::new(store.connection())?;
+    let mut line_compressor = LineCompressor::new(database.connection())?;
     let mut agents = Vec::new();
     for transcript_file in transcript_files {
-        match parse_transcript_file(store, &mut line_packer, transcript_file) {
+        match parse_transcript_file(database, &mut line_compressor, transcript_file) {
             Ok(file_outcome) => {
                 if file_outcome.lines_added > 0 {
                     run.files_with_new_lines += 1;
                 }
                 if file_outcome.lines_never_seen_before > 0 {
-                    agents.push(AwaitingAccounting {
+                    agents.push(PendingAttribution {
                         session_id: transcript_file.session_id.clone(),
                         agent_id: transcript_file.agent_id.clone(),
                     });
@@ -88,34 +90,34 @@ pub fn keep_new_lines(
     Ok(agents)
 }
 
-pub fn read_every_run_file(store: &Store, run: &mut ParseRun) {
+pub fn read_every_run_file(database: &Database, run: &mut ParseRun) {
     if let Err(failure) = squire_runs_folder()
-        .and_then(|squire_runs_folder| record_every_squire_run(store, &squire_runs_folder))
+        .and_then(|squire_runs_folder| record_every_squire_run(database, &squire_runs_folder))
     {
         run.note_failure(&failure);
     }
     match charkol_dev_logs_folder()
-        .and_then(|logs_folder| read_charkol_run_files(store, &logs_folder))
+        .and_then(|logs_folder| read_charkol_run_files(database, &logs_folder))
     {
         Ok(charkol_run_files) => run.charkol_run_files = charkol_run_files,
         Err(failure) => run.note_failure(&failure),
     }
 }
 
-pub fn settle(store: &Store, run: &mut ParseRun) {
+pub fn update_launches_and_agent_runs(database: &Database, run: &mut ParseRun) {
     if let Err(failure) = squire_runs_folder()
-        .and_then(|squire_runs_folder| link_new_launches(store, &squire_runs_folder))
-        .and_then(|()| settle_agent_runs(store))
+        .and_then(|squire_runs_folder| link_new_launches(database, &squire_runs_folder))
+        .and_then(|()| update_agent_runs(database))
     {
         run.note_failure(&failure);
     }
 }
 
-pub fn account_for(store: &Store, agents: Vec<AwaitingAccounting>, run: &mut ParseRun) {
+pub fn attribute_agents(database: &Database, agents: Vec<PendingAttribution>, run: &mut ParseRun) {
     if agents.is_empty() {
         return;
     }
-    if let Err(failure) = store.index_every_place() {
+    if let Err(failure) = database.create_byte_offset_indexes() {
         run.note_failure(&failure);
         return;
     }
@@ -127,65 +129,65 @@ pub fn account_for(store: &Store, agents: Vec<AwaitingAccounting>, run: &mut Par
             .push(agent.agent_id);
     }
     for (session_id, agent_ids) in agents_by_session {
-        if let Err(failure) = account_for_a_session(store, &session_id, &agent_ids) {
+        if let Err(failure) = attribute_session(database, &session_id, &agent_ids) {
             run.note_failure(&failure);
         }
     }
 }
 
-fn account_for_a_session(
-    store: &Store,
+fn attribute_session(
+    database: &Database,
     session_id: &str,
     agent_ids: &[String],
 ) -> Result<(), String> {
-    store.begin()?;
-    let accounted = agent_ids
+    database.begin()?;
+    let result = agent_ids
         .iter()
         .map(|agent_id| {
-            store.note_that_it_was_accounted(agent_id)?;
-            attribute_agent(store.connection(), session_id, agent_id)
+            database.clear_pending_attribution(agent_id)?;
+            attribute_agent(database.connection(), session_id, agent_id)
         })
         .collect::<Result<Vec<NewPieces>, String>>()
-        .and_then(|new_pieces| measure_rereading(store.connection(), session_id, &new_pieces));
-    match accounted {
-        Ok(()) => store.commit(),
+        .and_then(|new_pieces| measure_rereading(database.connection(), session_id, &new_pieces));
+    match result {
+        Ok(()) => database.commit(),
         Err(failure) => {
-            store.roll_back();
+            database.roll_back();
             Err(failure)
         }
     }
 }
 
-fn settle_and_account_for_everything(store: &Store, run: &mut ParseRun) -> Result<(), String> {
-    read_every_run_file(store, run);
-    settle(store, run);
-    account_for(store, store.agents_awaiting_accounting()?, run);
+fn update_derived_tables(database: &Database, run: &mut ParseRun) -> Result<(), String> {
+    read_every_run_file(database, run);
+    update_launches_and_agent_runs(database, run);
+    attribute_agents(database, database.pending_attributions()?, run);
     Ok(())
 }
 
-pub fn make_the_tables_again(store: &Store) -> Result<ParseRun, String> {
+pub fn rebuild_derived_tables(database: &Database) -> Result<ParseRun, String> {
     let started = Instant::now();
-    store.expect_many_writes(true)?;
-    store.begin()?;
-    if let Err(failure) = store.clear_the_tables_made_from_lines() {
-        store.roll_back();
+    database.set_bulk_write_mode(true)?;
+    database.begin()?;
+    if let Err(failure) = database.drop_derived_tables() {
+        database.roll_back();
         return Err(failure);
     }
-    store.commit()?;
-    let kept_files = store.kept_transcript_files()?;
+    database.commit()?;
+    let stored_files = database.stored_transcript_files()?;
     let mut run = ParseRun {
-        transcript_file_count: kept_files.len() as u64,
+        transcript_file_count: stored_files.len() as u64,
         ..ParseRun::default()
     };
-    let line_unpacker = LineUnpacker::default();
-    let mut records_read_again = HashSet::new();
-    for (transcript_file_id, transcript_file) in kept_files {
-        match read_kept_lines_again(
-            store,
-            &line_unpacker,
+    let line_decompressor = LineDecompressor::default();
+    let mut reparsed_record_ids = HashSet::new();
+    for (transcript_file_id, transcript_file) in stored_files {
+        match reparse_raw_lines(
+            database,
+            &line_decompressor,
             &transcript_file,
             transcript_file_id,
-            &mut records_read_again,
+            &mut reparsed_record_ids,
         ) {
             Ok(mut file_outcome) => {
                 file_outcome.lines_added = file_outcome.lines_never_seen_before;
@@ -194,15 +196,15 @@ pub fn make_the_tables_again(store: &Store) -> Result<ParseRun, String> {
             Err(failure) => run.note_failure(&failure),
         }
     }
-    settle_and_account_for_everything(store, &mut run)?;
-    store.note_that_its_tables_are_made()?;
-    store.expect_many_writes(false)?;
+    update_derived_tables(database, &mut run)?;
+    database.set_schema_version()?;
+    database.set_bulk_write_mode(false)?;
     run.elapsed_seconds = started.elapsed().as_secs_f64();
     Ok(run)
 }
 
 fn sample_lines_of(transcript_files: &[TranscriptFile]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    let files_between_samples = (transcript_files.len() / MOST_FILES_SAMPLED).max(1);
+    let files_between_samples = (transcript_files.len() / MAX_SAMPLED_FILES).max(1);
     transcript_files
         .iter()
         .step_by(files_between_samples)
@@ -210,7 +212,7 @@ fn sample_lines_of(transcript_files: &[TranscriptFile]) -> impl Iterator<Item = 
         .flat_map(|file| {
             BufReader::new(file)
                 .split(b'\n')
-                .take(LINES_SAMPLED_FROM_A_FILE)
+                .take(MAX_SAMPLED_LINES_PER_FILE)
                 .filter_map(Result::ok)
         })
         .map(|line| without_secrets(&line).into_owned())
@@ -223,8 +225,8 @@ impl ParseRun {
     }
 
     fn add_a_file(&mut self, file_outcome: FileParseOutcome) {
-        if file_outcome.was_read_again_from_its_first_line {
-            self.files_read_again_from_their_first_line += 1;
+        if file_outcome.was_reset {
+            self.reset_files += 1;
         }
         self.bytes_added += file_outcome.bytes_added;
         self.lines_added += file_outcome.lines_added;
@@ -256,7 +258,7 @@ impl ParseRun {
         )
     }
 
-    pub fn describe(&self, store: &Store, store_path: &Path) -> Result<String, String> {
+    pub fn describe(&self, database: &Database, database_path: &Path) -> Result<String, String> {
         let mut description = self.headline();
         let _ = writeln!(
             description,
@@ -265,8 +267,8 @@ impl ParseRun {
             with_thousands_separators(self.charkol_run_files.run_files_with_new_lines),
             with_thousands_separators(self.charkol_run_files.task_rows_added)
         );
-        let _ = writeln!(description, "store {}", store_path.display());
-        for (table_name, row_count) in store.table_row_counts()? {
+        let _ = writeln!(description, "database {}", database_path.display());
+        for (table_name, row_count) in database.table_row_counts()? {
             let _ = writeln!(
                 description,
                 "  {table_name:<20} {:>12}",
@@ -277,7 +279,7 @@ impl ParseRun {
             ("transcript files that failed", self.files_that_failed),
             (
                 "transcript files that shrank and were read again from their first line",
-                self.files_read_again_from_their_first_line,
+                self.reset_files,
             ),
             ("lines that could not be read", self.unparseable_lines),
             (

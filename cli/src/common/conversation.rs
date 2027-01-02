@@ -391,5 +391,5 @@ pub fn record_ticket_action(
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {
-    format!("the store failed while recording what a session said and did: {error}")
+    format!("the database failed while recording what a session said and did: {error}")
 }

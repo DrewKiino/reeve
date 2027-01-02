@@ -1,14 +1,14 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 
-use crate::common::kept_lines::LineUnpacker;
+use crate::common::database::Database;
+use crate::common::raw_lines::LineDecompressor;
 use crate::common::secrets::without_secrets;
-use crate::common::store::Store;
 
 const LINE_END: u8 = b'\n';
 
 #[derive(Default)]
-pub struct KeptLinesCheck {
+pub struct VerificationResult {
     pub transcripts_compared: u64,
     pub transcripts_no_longer_on_disk: u64,
     pub lines_the_same: u64,
@@ -17,12 +17,12 @@ pub struct KeptLinesCheck {
     pub first_differences: Vec<String>,
 }
 
-pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
+pub fn verify_raw_lines(database: &Database) -> Result<VerificationResult, String> {
     const DIFFERENCES_NAMED: usize = 10;
-    let mut check = KeptLinesCheck::default();
-    let line_unpacker = LineUnpacker::default();
-    let bytes_read = store.bytes_read_by_path()?;
-    for (transcript_file_id, transcript_file) in store.kept_transcript_files()? {
+    let mut check = VerificationResult::default();
+    let line_decompressor = LineDecompressor::default();
+    let bytes_read = database.bytes_read_by_path()?;
+    for (transcript_file_id, transcript_file) in database.stored_transcript_files()? {
         let path = transcript_file.path.display().to_string();
         let Ok(file) = File::open(&transcript_file.path) else {
             check.transcripts_no_longer_on_disk += 1;
@@ -30,8 +30,8 @@ pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
         };
         check.transcripts_compared += 1;
         let length_when_the_check_began = bytes_read.get(&path).copied().unwrap_or(0);
-        let mut kept = store.records_by_byte_offset(transcript_file_id)?;
-        kept.retain(|byte_offset, _| *byte_offset < length_when_the_check_began);
+        let mut stored_records = database.records_by_byte_offset(transcript_file_id)?;
+        stored_records.retain(|byte_offset, _| *byte_offset < length_when_the_check_began);
         let mut lines_met = 0;
         let mut byte_offset = 0_u64;
         let mut reader = BufReader::new(file.take(length_when_the_check_began));
@@ -45,9 +45,9 @@ pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
                 break;
             }
             let expected = without_secrets(&line);
-            let rebuilt = match kept.get(&byte_offset) {
+            let rebuilt = match stored_records.get(&byte_offset) {
                 Some(record_id) => {
-                    line_unpacker.line_of_a_record(store.connection(), *record_id)?
+                    line_decompressor.line_of_a_record(database.connection(), *record_id)?
                 }
                 None => None,
             };
@@ -65,7 +65,7 @@ pub fn check_kept_lines(store: &Store) -> Result<KeptLinesCheck, String> {
             lines_met += 1;
             byte_offset += line_bytes as u64;
         }
-        check.lines_that_differ += (kept.len() as u64).saturating_sub(lines_met);
+        check.lines_that_differ += (stored_records.len() as u64).saturating_sub(lines_met);
     }
     Ok(check)
 }

@@ -418,7 +418,10 @@ fn powers_of_ten_spanning(smallest: f64, largest: f64) -> Vec<f64> {
 
 fn how_it_was_launched(run: &AgentRun) -> Option<String> {
     let kind = run.kind.as_deref().filter(|kind| !kind.is_empty());
-    let tool = run.launched_by_tool.as_deref().map(tool_name_without_its_server);
+    let tool = run
+        .launched_by_tool
+        .as_deref()
+        .map(tool_name_without_its_server);
     match (kind, tool) {
         (Some(kind), Some(tool)) => Some(format!("{kind}, launched by {tool}")),
         (Some(kind), None) => Some(kind.to_owned()),

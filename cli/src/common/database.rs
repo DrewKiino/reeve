@@ -5,22 +5,24 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::common::change_tracking::{
+    BYTE_OFFSET_INDEXES, CHANGE_TRACKING_SCHEMA, CHANGE_TRACKING_TRIGGERS,
+};
 use crate::common::transcript_files::TranscriptFile;
-use crate::common::what_changed::{INDEXES_BY_PLACE, WHAT_CHANGED_SCHEMA, WHAT_CHANGED_TRIGGERS};
-use crate::sys::keep_to_the_owner;
+use crate::sys::restrict_to_owner;
 
-const STORE_SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
-const FIRST_SCHEMA_VERSION_THAT_KEEPS_EVERY_LINE: i64 = 6;
+const FIRST_SCHEMA_VERSION_WITH_RAW_LINES: i64 = 6;
 
-const MOST_MS_TO_WAIT_FOR_ANOTHER_WRITER: u64 = 30_000;
+const BUSY_TIMEOUT_MS: u64 = 30_000;
 
 const WRITER_CACHE_KILOBYTES: i64 = 128 * 1024;
 
-const LOG_PAGES_BETWEEN_CHECKPOINTS: i64 = 1_000;
-const LOG_PAGES_BETWEEN_CHECKPOINTS_WHILE_MAKING_TABLES: i64 = 50_000;
+const WAL_AUTOCHECKPOINT_PAGES: i64 = 1_000;
+const REBUILD_WAL_AUTOCHECKPOINT_PAGES: i64 = 50_000;
 
-const TABLES_THAT_CANNOT_BE_READ_AGAIN: [&str; 5] = [
+const EXTERNAL_TABLES: [&str; 5] = [
     "squire_run",
     "charkol_run_file",
     "charkol_task_turn",
@@ -28,7 +30,7 @@ const TABLES_THAT_CANNOT_BE_READ_AGAIN: [&str; 5] = [
     "charkol_task_change",
 ];
 
-const TABLES_KEPT_WHEN_THE_REST_IS_MADE_AGAIN: [&str; 6] = [
+const RAW_TABLES: [&str; 6] = [
     "claude_folder",
     "transcript_file",
     "line_dictionary",
@@ -37,7 +39,7 @@ const TABLES_KEPT_WHEN_THE_REST_IS_MADE_AGAIN: [&str; 6] = [
     "transcript_line",
 ];
 
-const KEPT_LINES_SCHEMA: &str = "
+const RAW_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS claude_folder (
     claude_folder_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -161,7 +163,7 @@ CREATE TABLE agent_run (
 CREATE INDEX agent_run_by_main_session ON agent_run (main_session);
 ";
 
-const TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION: &str = "
+const UNVERSIONED_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS agent_launch (
     tool_call_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -236,7 +238,7 @@ FROM charkol_task_request
 JOIN tool_call ON tool_call.message_id = charkol_task_request.message_id;
 ";
 
-const STORE_SCHEMA: &str = "
+const DERIVED_SCHEMA: &str = "
 CREATE TABLE session (
     session_id TEXT PRIMARY KEY,
     project_folder TEXT NOT NULL,
@@ -467,14 +469,14 @@ const COUNTED_TABLES: [&str; 25] = [
     "charkol_task_change",
 ];
 
-pub struct Store {
+pub struct Database {
     connection: Connection,
 }
 
-pub struct OpenedStore {
-    pub store: Store,
-    pub must_make_its_tables_again: bool,
-    pub older_store_set_aside: Option<PathBuf>,
+pub struct OpenedDatabase {
+    pub database: Database,
+    pub needs_rebuild: bool,
+    pub backup_path: Option<PathBuf>,
 }
 
 pub struct TranscriptFileCheckpoint {
@@ -629,7 +631,7 @@ pub struct CharkolTaskChangeRow<'row> {
     pub at_ms: i64,
 }
 
-pub struct AwaitingAccounting {
+pub struct PendingAttribution {
     pub session_id: String,
     pub agent_id: String,
 }
@@ -704,129 +706,128 @@ fn sqlite_integer(count: impl TryInto<i64>) -> i64 {
     count.try_into().unwrap_or(i64::MAX)
 }
 
-trait StoreStep<T> {
-    fn or_say(self, what_the_store_was_doing: &str) -> Result<T, String>;
+trait DatabaseResultExt<T> {
+    fn context(self, action: &str) -> Result<T, String>;
 }
 
-impl<T> StoreStep<T> for rusqlite::Result<T> {
-    fn or_say(self, what_the_store_was_doing: &str) -> Result<T, String> {
-        self.map_err(|error| format!("the store failed while {what_the_store_was_doing}: {error}"))
+impl<T> DatabaseResultExt<T> for rusqlite::Result<T> {
+    fn context(self, action: &str) -> Result<T, String> {
+        self.map_err(|error| format!("the database failed while {action}: {error}"))
     }
 }
 
-impl Store {
-    pub fn open(store_path: &Path) -> Result<OpenedStore, String> {
-        if let Some(store_folder) = store_path.parent() {
-            fs::create_dir_all(store_folder).map_err(|error| {
-                format!("{} cannot be created: {error}", store_folder.display())
+impl Database {
+    pub fn open(database_path: &Path) -> Result<OpenedDatabase, String> {
+        if let Some(database_folder) = database_path.parent() {
+            fs::create_dir_all(database_folder).map_err(|error| {
+                format!("{} cannot be created: {error}", database_folder.display())
             })?;
         }
-        let mut connection = Self::connect(store_path)?;
+        let mut connection = Self::connect(database_path)?;
         let schema_version = Self::schema_version(&connection)?;
-        if schema_version > STORE_SCHEMA_VERSION {
+        if schema_version > SCHEMA_VERSION {
             return Err(format!(
-                "{} holds store layout {schema_version}, newer than this reeve's {STORE_SCHEMA_VERSION}, so it is left as it is; open it with a newer reeve or name another store",
-                store_path.display()
+                "{} has schema version {schema_version}, newer than this reeve's {SCHEMA_VERSION}, so it was not changed; open it with a newer reeve or name another database",
+                database_path.display()
             ));
         }
-        let mut older_store_set_aside = None;
-        if (1..FIRST_SCHEMA_VERSION_THAT_KEEPS_EVERY_LINE).contains(&schema_version) {
-            let set_aside = Self::set_aside(connection, store_path, schema_version)?;
-            connection = Self::connect(store_path)?;
-            older_store_set_aside = Some(set_aside);
+        let mut backup_path = None;
+        if (1..FIRST_SCHEMA_VERSION_WITH_RAW_LINES).contains(&schema_version) {
+            let back_up_old_database =
+                Self::back_up_old_database(connection, database_path, schema_version)?;
+            connection = Self::connect(database_path)?;
+            backup_path = Some(back_up_old_database);
         }
-        let store = Store { connection };
-        let must_make_its_tables_again = older_store_set_aside.is_none()
-            && schema_version != 0
-            && schema_version < STORE_SCHEMA_VERSION;
-        if Self::schema_version(&store.connection)? == 0 {
-            store.begin()?;
-            let created = store
+        let database = Database { connection };
+        let needs_rebuild =
+            backup_path.is_none() && schema_version != 0 && schema_version < SCHEMA_VERSION;
+        if Self::schema_version(&database.connection)? == 0 {
+            database.begin()?;
+            let created = database
                 .connection
-                .execute_batch(KEPT_LINES_SCHEMA)
-                .and_then(|()| store.create_the_tables_made_from_lines())
-                .or_say("creating its tables")
-                .and_then(|()| store.note_that_its_tables_are_made());
+                .execute_batch(RAW_SCHEMA)
+                .and_then(|()| database.create_derived_tables())
+                .context("creating its tables")
+                .and_then(|()| database.set_schema_version());
             if let Err(failure) = created {
-                store.roll_back();
+                database.roll_back();
                 return Err(failure);
             }
-            store.commit()?;
+            database.commit()?;
         }
-        if let Some(older_store) = &older_store_set_aside {
-            store.copy_what_cannot_be_read_again(older_store)?;
+        if let Some(backup) = &backup_path {
+            database.copy_external_tables(backup)?;
         }
-        Ok(OpenedStore {
-            store,
-            must_make_its_tables_again,
-            older_store_set_aside,
+        Ok(OpenedDatabase {
+            database,
+            needs_rebuild,
+            backup_path,
         })
     }
 
-    fn create_the_tables_made_from_lines(&self) -> rusqlite::Result<()> {
-        self.connection.execute_batch(STORE_SCHEMA)?;
+    fn create_derived_tables(&self) -> rusqlite::Result<()> {
+        self.connection.execute_batch(DERIVED_SCHEMA)?;
         self.connection.execute_batch(CONVERSATION_SCHEMA)?;
-        self.connection
-            .execute_batch(TABLES_ADDED_WITHOUT_A_NEW_SCHEMA_VERSION)?;
-        self.connection.execute_batch(WHAT_CHANGED_SCHEMA)?;
-        self.connection.execute_batch(WHAT_CHANGED_TRIGGERS)
+        self.connection.execute_batch(UNVERSIONED_TABLES)?;
+        self.connection.execute_batch(CHANGE_TRACKING_SCHEMA)?;
+        self.connection.execute_batch(CHANGE_TRACKING_TRIGGERS)
     }
 
-    fn set_aside(
+    fn back_up_old_database(
         connection: Connection,
-        store_path: &Path,
+        database_path: &Path,
         schema_version: i64,
     ) -> Result<PathBuf, String> {
         connection
             .execute_batch("PRAGMA journal_mode = DELETE;")
-            .or_say("setting an older store aside")?;
+            .context("backing up the old database")?;
         drop(connection);
-        let mut name = store_path.as_os_str().to_owned();
-        name.push(format!(".layout-{schema_version}"));
-        let set_aside = PathBuf::from(name);
-        if set_aside.exists() {
+        let mut name = database_path.as_os_str().to_owned();
+        name.push(format!(".schema-v{schema_version}"));
+        let back_up_old_database = PathBuf::from(name);
+        if back_up_old_database.exists() {
             return Err(format!(
-                "{} holds an older layout and {} already exists, so nothing was moved",
-                store_path.display(),
-                set_aside.display()
+                "{} has an older schema version and its backup {} already exists, so nothing was moved",
+                database_path.display(),
+                back_up_old_database.display()
             ));
         }
-        fs::rename(store_path, &set_aside)
-            .map_err(|error| format!("{} cannot be set aside: {error}", store_path.display()))?;
-        Ok(set_aside)
+        fs::rename(database_path, &back_up_old_database)
+            .map_err(|error| format!("{} cannot be backed up: {error}", database_path.display()))?;
+        Ok(back_up_old_database)
     }
 
-    fn copy_what_cannot_be_read_again(&self, older_store: &Path) -> Result<(), String> {
+    fn copy_external_tables(&self, backup: &Path) -> Result<(), String> {
         self.connection
             .execute(
                 "ATTACH DATABASE ?1 AS older",
-                params![older_store.display().to_string()],
+                params![backup.display().to_string()],
             )
-            .or_say("opening the older store")?;
-        for table in TABLES_THAT_CANNOT_BE_READ_AGAIN {
-            let older_store_has_it: bool = self
+            .context("opening the backup")?;
+        for table in EXTERNAL_TABLES {
+            let backup_has_table: bool = self
                 .connection
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM older.sqlite_master WHERE type = 'table' AND name = ?1)",
                     params![table],
                     |row| row.get(0),
                 )
-                .or_say("reading the older store")?;
-            if older_store_has_it {
+                .context("reading the backup")?;
+            if backup_has_table {
                 self.connection
                     .execute_batch(&format!(
                         "INSERT OR IGNORE INTO main.{table} SELECT * FROM older.{table}"
                     ))
-                    .or_say("copying from the older store")?;
+                    .context("copying from the backup")?;
             }
         }
         self.connection
             .execute_batch("DETACH DATABASE older")
-            .or_say("closing the older store")
+            .context("closing the backup")
     }
 
-    pub fn clear_the_tables_made_from_lines(&self) -> Result<(), String> {
-        let made_from_lines: Vec<String> = self
+    pub fn drop_derived_tables(&self) -> Result<(), String> {
+        let derived_tables: Vec<String> = self
             .connection
             .prepare(
                 "SELECT name FROM sqlite_master
@@ -838,61 +839,61 @@ impl Store {
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<Vec<String>>>()
             })
-            .or_say("listing its tables")?
+            .context("listing its tables")?
             .into_iter()
             .filter(|table| {
-                !TABLES_KEPT_WHEN_THE_REST_IS_MADE_AGAIN.contains(&table.as_str())
-                    && !TABLES_THAT_CANNOT_BE_READ_AGAIN.contains(&table.as_str())
+                !RAW_TABLES.contains(&table.as_str())
+                    && !EXTERNAL_TABLES.contains(&table.as_str())
             })
             .collect();
         self.connection
-            .execute_batch("DROP VIEW IF EXISTS charkol_task_tool_call; DROP VIEW IF EXISTS charkol_task_request;")
-            .or_say("clearing its views")?;
-        for table in made_from_lines {
+            .execute_batch("DROP VIEW IF EXISTS charkol_task_tool_call; DROP VIEW IF EXISTS charkol_task_request; DROP TRIGGER IF EXISTS squire_run_found;")
+            .context("dropping its views and triggers")?;
+        for table in derived_tables {
             self.connection
                 .execute_batch(&format!("DROP TABLE {table}"))
-                .or_say("clearing a table")?;
+                .context("clearing a table")?;
         }
-        self.create_the_tables_made_from_lines()
-            .or_say("creating its tables again")
+        self.create_derived_tables()
+            .context("recreating its tables")
     }
 
-    fn connect(store_path: &Path) -> Result<Connection, String> {
-        keep_to_the_owner(store_path).map_err(|error| {
+    fn connect(database_path: &Path) -> Result<Connection, String> {
+        restrict_to_owner(database_path).map_err(|error| {
             format!(
-                "{} cannot be kept to its owner: {error}",
-                store_path.display()
+                "the permissions of {} cannot be restricted to its owner: {error}",
+                database_path.display()
             )
         })?;
-        let connection = Connection::open(store_path)
-            .map_err(|error| format!("{} cannot be opened: {error}", store_path.display()))?;
+        let connection = Connection::open(database_path)
+            .map_err(|error| format!("{} cannot be opened: {error}", database_path.display()))?;
         connection
-            .busy_timeout(Duration::from_millis(MOST_MS_TO_WAIT_FOR_ANOTHER_WRITER))
+            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .and_then(|()| {
                 connection.execute_batch(&format!(
                     "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -{WRITER_CACHE_KILOBYTES};"
                 ))
             })
-            .or_say("setting its journal mode")?;
+            .context("setting its journal mode")?;
         Ok(connection)
     }
 
     fn schema_version(connection: &Connection) -> Result<i64, String> {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .or_say("reading its schema version")
+            .context("reading its schema version")
     }
 
     pub fn begin(&self) -> Result<(), String> {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
-            .or_say("starting a transaction")
+            .context("starting a transaction")
     }
 
     pub fn commit(&self) -> Result<(), String> {
         self.connection
             .execute_batch("COMMIT")
-            .or_say("committing a transaction")
+            .context("committing a transaction")
     }
 
     pub fn roll_back(&self) {
@@ -921,7 +922,7 @@ impl Store {
                     transcript_file.is_main_thread
                 ])
             })
-            .or_say("registering a transcript file")?;
+            .context("registering a transcript file")?;
         self.connection
             .prepare_cached(
                 "SELECT transcript_file_id, bytes_read FROM transcript_file WHERE path = ?1",
@@ -935,28 +936,28 @@ impl Store {
                     })
                 })
             })
-            .or_say("reading how far a transcript file was read")
+            .context("reading how far a transcript file was read")
     }
 
-    pub fn forget_transcript_file_progress(&self, transcript_file_id: i64) -> Result<(), String> {
+    pub fn reset_transcript_file(&self, transcript_file_id: i64) -> Result<(), String> {
         self.connection
             .execute(
                 "UPDATE transcript_file SET bytes_read = 0, lines_read = 0, unparseable_lines = 0 WHERE transcript_file_id = ?1",
                 params![transcript_file_id],
             )
-            .or_say("resetting how far a transcript file was read")?;
+            .context("resetting how far a transcript file was read")?;
         self.connection
             .execute(
                 "DELETE FROM record_type_count WHERE transcript_file_id = ?1",
                 params![transcript_file_id],
             )
-            .or_say("clearing a transcript file's record counts")?;
+            .context("clearing a transcript file's record counts")?;
         self.connection
             .execute(
                 "DELETE FROM transcript_line WHERE transcript_file_id = ?1",
                 params![transcript_file_id],
             )
-            .or_say("clearing which lines a transcript file held")?;
+            .context("clearing which lines a transcript file held")?;
         Ok(())
     }
 
@@ -970,7 +971,7 @@ impl Store {
                     })?
                     .collect()
             })
-            .or_say("reading how far each transcript was read")
+            .context("reading how far each transcript was read")
     }
 
     pub fn records_by_byte_offset(
@@ -988,10 +989,10 @@ impl Store {
                     })?
                     .collect()
             })
-            .or_say("listing a transcript's lines")
+            .context("listing a transcript's lines")
     }
 
-    pub fn kept_transcript_files(&self) -> Result<Vec<(i64, TranscriptFile)>, String> {
+    pub fn stored_transcript_files(&self) -> Result<Vec<(i64, TranscriptFile)>, String> {
         self.connection
             .prepare_cached(
                 "SELECT transcript_file_id, path, project_folder, session_id, agent_id, is_main_thread
@@ -1013,7 +1014,7 @@ impl Store {
                     })?
                     .collect()
             })
-            .or_say("listing the transcripts it keeps")
+            .context("listing the stored transcripts")
     }
 
     pub fn advance_transcript_file(&self, progress: &TranscriptFileProgress) -> Result<(), String> {
@@ -1032,7 +1033,7 @@ impl Store {
                     progress.harness_version
                 ])
             })
-            .or_say("recording how far a transcript file was read")?;
+            .context("recording how far a transcript file was read")?;
         Ok(())
     }
 
@@ -1062,7 +1063,7 @@ impl Store {
                     sqlite_integer(byte_count)
                 ])
             })
-            .or_say("counting records by type")?;
+            .context("counting records by type")?;
         Ok(())
     }
 
@@ -1070,7 +1071,7 @@ impl Store {
         self.connection
             .prepare_cached("INSERT INTO session (session_id, project_folder) VALUES (?1, ?2) ON CONFLICT(session_id) DO NOTHING")
             .and_then(|mut statement| statement.execute(params![session_id, project_folder]))
-            .or_say("registering a session")?;
+            .context("registering a session")?;
         Ok(())
     }
 
@@ -1090,7 +1091,7 @@ impl Store {
             .and_then(|mut statement| {
                 statement.execute(params![agent_id, facts.first_record_ms, facts.last_record_ms])
             })
-            .or_say("recording when an agent worked")?;
+            .context("recording when an agent worked")?;
         self.connection
             .prepare_cached(
                 "UPDATE session SET
@@ -1121,7 +1122,7 @@ impl Store {
                     facts.was_typed_into
                 ])
             })
-            .or_say("recording what a transcript says about its session")?;
+            .context("recording what a transcript says about its session")?;
         Ok(())
     }
 
@@ -1151,7 +1152,7 @@ impl Store {
                     agent.started_by_tool_call_id
                 ])
             })
-            .or_say("recording an agent")?;
+            .context("recording an agent")?;
         Ok(())
     }
 
@@ -1170,7 +1171,7 @@ impl Store {
                     attempt.model
                 ])
             })
-            .or_say("recording a request attempt")?;
+            .context("recording a request attempt")?;
         Ok(())
     }
 
@@ -1182,7 +1183,7 @@ impl Store {
                     .query_row(params![message_id], |row| row.get(0))
                     .optional()
             })
-            .or_say("looking up which transcript file holds a request")
+            .context("looking up which transcript file holds a request")
     }
 
     pub fn upsert_request_entry(&self, entry: &RequestEntryRow) -> Result<(), String> {
@@ -1233,7 +1234,7 @@ impl Store {
                     sqlite_integer(entry.thinking_json_bytes)
                 ])
             })
-            .or_say("recording a request")?;
+            .context("recording a request")?;
         Ok(())
     }
 
@@ -1259,7 +1260,7 @@ impl Store {
                     tool_call.call_record_id
                 ])
             })
-            .or_say("recording a tool call")?;
+            .context("recording a tool call")?;
         Ok(())
     }
 
@@ -1278,7 +1279,7 @@ impl Store {
                     bash_program.subcommand
                 ])
             })
-            .or_say("recording a program a Bash call ran")?;
+            .context("recording a program a Bash call ran")?;
         Ok(())
     }
 
@@ -1298,7 +1299,7 @@ impl Store {
                     file_touch.was_changed
                 ])
             })
-            .or_say("recording a file a tool call touched")?;
+            .context("recording a file a tool call touched")?;
         Ok(())
     }
 
@@ -1324,7 +1325,7 @@ impl Store {
                     tool_result.result_record_id
                 ])
             })
-            .or_say("recording a tool result")?;
+            .context("recording a tool result")?;
         Ok(rows_changed > 0)
     }
 
@@ -1332,7 +1333,7 @@ impl Store {
         self.connection
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM tool_call WHERE tool_call_id = ?1)")
             .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
-            .or_say("looking up a tool call")
+            .context("looking up a tool call")
     }
 
     pub fn insert_agent_launch(&self, agent_launch: &AgentLaunchRow) -> Result<(), String> {
@@ -1354,7 +1355,7 @@ impl Store {
                     agent_launch.launched_ms
                 ])
             })
-            .or_say("recording an agent launch")?;
+            .context("recording an agent launch")?;
         Ok(())
     }
 
@@ -1364,14 +1365,14 @@ impl Store {
                 "SELECT EXISTS (SELECT 1 FROM agent_run WHERE agent_id = ?1 AND was_launched = 1)",
             )
             .and_then(|mut statement| statement.query_row(params![agent_id], |row| row.get(0)))
-            .or_say("looking up an agent run")
+            .context("looking up an agent run")
     }
 
     pub fn launch_is_known(&self, tool_call_id: &str) -> Result<bool, String> {
         self.connection
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM agent_launch WHERE tool_call_id = ?1)")
             .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
-            .or_say("looking up an agent launch")
+            .context("looking up an agent launch")
     }
 
     pub fn called_tool(&self, tool_call_id: &str) -> Result<Option<CalledTool>, String> {
@@ -1395,7 +1396,7 @@ impl Store {
                     })
                     .optional()
             })
-            .or_say("looking up a tool call")
+            .context("looking up a tool call")
     }
 
     pub fn launch_awaits_its_agent(&self, tool_call_id: &str) -> Result<bool, String> {
@@ -1404,7 +1405,7 @@ impl Store {
                 "SELECT EXISTS (SELECT 1 FROM agent_launch WHERE tool_call_id = ?1 AND launched_session_id IS NULL)",
             )
             .and_then(|mut statement| statement.query_row(params![tool_call_id], |row| row.get(0)))
-            .or_say("looking up an agent launch")
+            .context("looking up an agent launch")
     }
 
     pub fn record_launched_session(
@@ -1418,7 +1419,7 @@ impl Store {
                  WHERE tool_call_id = ?1 AND launched_session_id IS NULL",
             )
             .and_then(|mut statement| statement.execute(params![tool_call_id, launched_session_id]))
-            .or_say("recording which session an agent launch started")?;
+            .context("recording which session an agent launch started")?;
         Ok(())
     }
 
@@ -1435,7 +1436,7 @@ impl Store {
                     squire_run.description
                 ])
             })
-            .or_say("recording a squire run")?;
+            .context("recording a squire run")?;
         Ok(())
     }
 
@@ -1460,7 +1461,7 @@ impl Store {
                     lines_read: 0,
                 })
             })
-            .or_say("reading how far a Charkol run file was read")
+            .context("reading how far a Charkol run file was read")
     }
 
     pub fn advance_charkol_run_file(
@@ -1480,7 +1481,7 @@ impl Store {
                     sqlite_integer(progress.lines_read)
                 ])
             })
-            .or_say("recording how far a Charkol run file was read")?;
+            .context("recording how far a Charkol run file was read")?;
         Ok(())
     }
 
@@ -1488,14 +1489,14 @@ impl Store {
         self.connection
             .prepare_cached("SELECT run FROM charkol_run_file ORDER BY run")
             .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
-            .or_say("listing the Charkol run files it read")
+            .context("listing the Charkol run files it read")
     }
 
     pub fn forget_charkol_run_file(&self, run: &str) -> Result<(), String> {
         self.connection
             .prepare_cached("DELETE FROM charkol_run_file WHERE run = ?1")
             .and_then(|mut statement| statement.execute(params![run]))
-            .or_say("forgetting a Charkol run file that is gone")?;
+            .context("forgetting a Charkol run file that is gone")?;
         Ok(())
     }
 
@@ -1527,7 +1528,7 @@ impl Store {
                 ])
             })
             .map(|rows_added| rows_added as u64)
-            .or_say("recording a Charkol task turn")
+            .context("recording a Charkol task turn")
     }
 
     pub fn insert_charkol_task_finish(
@@ -1555,7 +1556,7 @@ impl Store {
                 ])
             })
             .map(|rows_added| rows_added as u64)
-            .or_say("recording how a Charkol task finished")
+            .context("recording how a Charkol task finished")
     }
 
     pub fn insert_charkol_task_change(
@@ -1579,13 +1580,13 @@ impl Store {
                 ])
             })
             .map(|rows_added| rows_added as u64)
-            .or_say("recording a Charkol task revert or reapply")
+            .context("recording a Charkol task revert or reapply")
     }
 
-    pub fn launches_to_link(&self) -> Result<Vec<UnlinkedLaunch>, String> {
+    pub fn pending_launch_links(&self) -> Result<Vec<UnlinkedLaunch>, String> {
         self.connection
             .prepare_cached(
-                "SELECT tool_call_id, kind, description, launched_ms FROM launch_to_link
+                "SELECT tool_call_id, kind, description, launched_ms FROM pending_launch_link
                  JOIN agent_launch USING (tool_call_id)
                  WHERE launched_session_id IS NULL
                  ORDER BY launched_ms",
@@ -1602,80 +1603,76 @@ impl Store {
                     })?
                     .collect()
             })
-            .or_say("listing agent launches without their agent")
+            .context("listing agent launches without their agent")
     }
 
-    pub fn forget_the_launches_to_link(&self) -> Result<(), String> {
+    pub fn clear_pending_launch_links(&self) -> Result<(), String> {
         self.connection
-            .execute_batch("DELETE FROM launch_to_link")
-            .or_say("clearing the agent launches it looked at")
+            .execute_batch("DELETE FROM pending_launch_link")
+            .context("clearing pending launch links")
     }
 
     pub fn squire_runs_known(&self) -> Result<HashSet<String>, String> {
         self.connection
             .prepare_cached("SELECT session_id FROM squire_run")
             .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
-            .or_say("listing the squire runs it knows")
+            .context("listing the squire runs it knows")
     }
 
     pub fn changed_sessions_without_a_squire_run(&self) -> Result<Vec<String>, String> {
         self.connection
             .prepare_cached(
-                "SELECT session_id FROM agent_to_settle
-                 JOIN session ON session.session_id = agent_to_settle.agent_id
+                "SELECT session_id FROM pending_agent_run
+                 JOIN session ON session.session_id = pending_agent_run.agent_id
                  WHERE NOT EXISTS (SELECT 1 FROM squire_run WHERE squire_run.session_id = session.session_id)",
             )
             .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
-            .or_say("listing the sessions that changed")
+            .context("listing the sessions that changed")
     }
 
-    pub fn note_new_lines_of(&self, agent_id: &str) -> Result<(), String> {
+    pub fn mark_agent_run_pending(&self, agent_id: &str) -> Result<(), String> {
         self.connection
-            .prepare_cached("INSERT OR IGNORE INTO agent_to_settle (agent_id) VALUES (?1)")
+            .prepare_cached("INSERT OR IGNORE INTO pending_agent_run (agent_id) VALUES (?1)")
             .and_then(|mut statement| statement.execute(params![agent_id]))
-            .or_say("noting an agent with new lines")?;
+            .context("marking an agent run as pending")?;
         Ok(())
     }
 
-    pub fn note_that_it_awaits_accounting(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<(), String> {
+    pub fn mark_attribution_pending(&self, session_id: &str, agent_id: &str) -> Result<(), String> {
         self.connection
             .prepare_cached(
-                "INSERT OR IGNORE INTO agent_to_account (agent_id, session_id) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO pending_attribution (agent_id, session_id) VALUES (?1, ?2)",
             )
             .and_then(|mut statement| statement.execute(params![agent_id, session_id]))
-            .or_say("noting an agent that awaits accounting")?;
+            .context("marking an agent's attribution as pending")?;
         Ok(())
     }
 
-    pub fn agents_awaiting_accounting(&self) -> Result<Vec<AwaitingAccounting>, String> {
+    pub fn pending_attributions(&self) -> Result<Vec<PendingAttribution>, String> {
         self.connection
-            .prepare_cached("SELECT session_id, agent_id FROM agent_to_account")
+            .prepare_cached("SELECT session_id, agent_id FROM pending_attribution")
             .and_then(|mut statement| {
                 statement
                     .query_map([], |row| {
-                        Ok(AwaitingAccounting {
+                        Ok(PendingAttribution {
                             session_id: row.get(0)?,
                             agent_id: row.get(1)?,
                         })
                     })?
                     .collect()
             })
-            .or_say("listing the agents that await accounting")
+            .context("listing pending attributions")
     }
 
-    pub fn note_that_it_was_accounted(&self, agent_id: &str) -> Result<(), String> {
+    pub fn clear_pending_attribution(&self, agent_id: &str) -> Result<(), String> {
         self.connection
-            .prepare_cached("DELETE FROM agent_to_account WHERE agent_id = ?1")
+            .prepare_cached("DELETE FROM pending_attribution WHERE agent_id = ?1")
             .and_then(|mut statement| statement.execute(params![agent_id]))
-            .or_say("noting that an agent was accounted")?;
+            .context("clearing a pending attribution")?;
         Ok(())
     }
 
-    pub fn bytes_read_of(&self, path: &str) -> Result<Option<u64>, String> {
+    pub fn bytes_read_for(&self, path: &str) -> Result<Option<u64>, String> {
         self.connection
             .prepare_cached("SELECT bytes_read FROM transcript_file WHERE path = ?1")
             .and_then(|mut statement| {
@@ -1685,20 +1682,20 @@ impl Store {
                     })
                     .optional()
             })
-            .or_say("reading how far a transcript was read")
+            .context("reading how far a transcript was read")
     }
 
-    pub fn index_every_place(&self) -> Result<(), String> {
+    pub fn create_byte_offset_indexes(&self) -> Result<(), String> {
         self.connection
-            .execute_batch(INDEXES_BY_PLACE)
-            .or_say("indexing where each line stands")
+            .execute_batch(BYTE_OFFSET_INDEXES)
+            .context("creating its byte offset indexes")
     }
 
-    pub fn expect_many_writes(&self, are_many: bool) -> Result<(), String> {
-        let log_pages = if are_many {
-            LOG_PAGES_BETWEEN_CHECKPOINTS_WHILE_MAKING_TABLES
+    pub fn set_bulk_write_mode(&self, is_bulk: bool) -> Result<(), String> {
+        let log_pages = if is_bulk {
+            REBUILD_WAL_AUTOCHECKPOINT_PAGES
         } else {
-            LOG_PAGES_BETWEEN_CHECKPOINTS
+            WAL_AUTOCHECKPOINT_PAGES
         };
         self.connection
             .query_row(
@@ -1706,13 +1703,13 @@ impl Store {
                 [],
                 |_| Ok(()),
             )
-            .or_say("setting how often it moves its log into place")
+            .context("setting its WAL checkpoint interval")
     }
 
-    pub fn note_that_its_tables_are_made(&self) -> Result<(), String> {
+    pub fn set_schema_version(&self) -> Result<(), String> {
         self.connection
-            .pragma_update(None, "user_version", STORE_SCHEMA_VERSION)
-            .or_say("noting its layout")
+            .pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("setting its schema version")
     }
 
     pub fn earliest_unclaimed_squire_run_after(
@@ -1736,7 +1733,7 @@ impl Store {
                     )
                     .optional()
             })
-            .or_say("finding the squire run an agent launch started")
+            .context("finding the squire run an agent launch started")
     }
 
     pub fn insert_prompt(&self, prompt: &PromptRow) -> Result<(), String> {
@@ -1759,7 +1756,7 @@ impl Store {
                     sqlite_integer(prompt.byte_offset)
                 ])
             })
-            .or_say("recording a prompt")?;
+            .context("recording a prompt")?;
         Ok(())
     }
 
@@ -1784,7 +1781,7 @@ impl Store {
                     sqlite_integer(compaction.byte_offset)
                 ])
             })
-            .or_say("recording a compaction")?;
+            .context("recording a compaction")?;
         Ok(())
     }
 
@@ -1808,7 +1805,7 @@ impl Store {
                     sqlite_integer(attachment.byte_offset)
                 ])
             })
-            .or_say("recording an attachment")?;
+            .context("recording an attachment")?;
         Ok(())
     }
 
@@ -1825,7 +1822,7 @@ impl Store {
                         row.get::<_, i64>(0)
                     })
                     .map(|row_count| (*table_name, row_count.unsigned_abs()))
-                    .or_say("counting its rows")
+                    .context("counting its rows")
             })
             .collect()
     }

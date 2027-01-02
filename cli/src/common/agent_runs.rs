@@ -2,10 +2,10 @@ use std::collections::HashSet;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::common::store::Store;
+use crate::common::database::Database;
 
-const LONGEST_WAIT_FOR_A_LAUNCHED_SESSION_MS: i64 = 10 * 60 * 1000;
-const MOST_LAUNCHES_ABOVE_AN_AGENT: usize = 64;
+const LAUNCHED_SESSION_TIMEOUT_MS: i64 = 10 * 60 * 1000;
+const MAX_LAUNCH_DEPTH: usize = 64;
 
 struct KnownAgent {
     agent_id: String,
@@ -19,21 +19,21 @@ struct KnownAgent {
     last_ms: Option<i64>,
 }
 
-pub fn settle_agent_runs(store: &Store) -> Result<(), String> {
-    store.begin()?;
-    match write_agent_runs(store.connection()) {
-        Ok(()) => store.commit(),
+pub fn update_agent_runs(database: &Database) -> Result<(), String> {
+    database.begin()?;
+    match write_agent_runs(database.connection()) {
+        Ok(()) => database.commit(),
         Err(failure) => {
-            store.roll_back();
+            database.roll_back();
             Err(format!(
-                "the store failed while settling its agent runs: {failure}"
+                "the database failed while updating its agent runs: {failure}"
             ))
         }
     }
 }
 
 fn write_agent_runs(connection: &Connection) -> rusqlite::Result<()> {
-    let changed_agents = agents_to_settle(connection)?;
+    let changed_agents = pending_agent_runs(connection)?;
     let mut agents_whose_main_session_may_differ = Vec::new();
     for agent in &changed_agents {
         let known_before = run_known_before(connection, &agent.agent_id)?;
@@ -71,7 +71,7 @@ fn write_agent_runs(connection: &Connection) -> rusqlite::Result<()> {
         }
     }
     write_main_sessions(connection, agents_whose_main_session_may_differ)?;
-    connection.execute("DELETE FROM agent_to_settle", [])?;
+    connection.execute("DELETE FROM pending_agent_run", [])?;
     Ok(())
 }
 
@@ -119,7 +119,7 @@ fn write_main_sessions(
 fn main_session_of(connection: &Connection, agent_id: &str) -> rusqlite::Result<String> {
     let mut top_agent = agent_id.to_owned();
     let mut session_of_the_top_agent = None;
-    for _ in 0..=MOST_LAUNCHES_ABOVE_AN_AGENT {
+    for _ in 0..=MAX_LAUNCH_DEPTH {
         let run: Option<(String, Option<String>)> = connection
             .prepare_cached("SELECT session_id, launched_by FROM agent_run WHERE agent_id = ?1")?
             .query_row(params![top_agent], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -154,7 +154,7 @@ fn write_what_only_its_lines_tell(
     Ok(())
 }
 
-fn agents_to_settle(connection: &Connection) -> rusqlite::Result<Vec<KnownAgent>> {
+fn pending_agent_runs(connection: &Connection) -> rusqlite::Result<Vec<KnownAgent>> {
     let mut agents: Vec<KnownAgent> = connection
         .prepare_cached(
             "WITH launch AS (
@@ -165,7 +165,7 @@ fn agents_to_settle(connection: &Connection) -> rusqlite::Result<Vec<KnownAgent>
                  JOIN session ON session.session_id = agent_launch.launched_session_id
                  LEFT JOIN tool_call ON tool_call.tool_call_id = agent_launch.tool_call_id
                  WHERE agent_launch.launched_session_id IN (
-                         SELECT agent.session_id FROM agent_to_settle JOIN agent USING (agent_id))
+                         SELECT agent.session_id FROM pending_agent_run JOIN agent USING (agent_id))
                    AND agent_launch.continues_an_agent = 0
                    AND agent_launch.session_id <> agent_launch.launched_session_id
                    AND (session.was_typed_into = 0 OR instr(agent_launch.launcher, 'launch_') > 0)
@@ -179,14 +179,14 @@ fn agents_to_settle(connection: &Connection) -> rusqlite::Result<Vec<KnownAgent>
                     agent.is_main_thread = 0 OR launch.launched_by IS NOT NULL OR squire_run.session_id IS NOT NULL,
                     CASE WHEN agent.is_main_thread = 1 THEN session.first_record_ms ELSE agent.first_record_ms END,
                     CASE WHEN agent.is_main_thread = 1 THEN session.last_record_ms ELSE agent.last_record_ms END
-             FROM agent_to_settle
+             FROM pending_agent_run
              JOIN agent USING (agent_id)
              JOIN session ON session.session_id = agent.session_id
              LEFT JOIN launch ON launch.session_id = agent.session_id AND launch.launch_order = 1
              LEFT JOIN squire_run ON squire_run.session_id = agent.session_id
              LEFT JOIN tool_call AS starting_call ON starting_call.tool_call_id = agent.started_by_tool_call_id",
         )?
-        .query_map(params![LONGEST_WAIT_FOR_A_LAUNCHED_SESSION_MS], |row| {
+        .query_map(params![LAUNCHED_SESSION_TIMEOUT_MS], |row| {
             Ok(KnownAgent {
                 agent_id: row.get(0)?,
                 session_id: row.get(1)?,

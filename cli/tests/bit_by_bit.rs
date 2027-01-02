@@ -9,7 +9,7 @@ use sessions::{append, turns};
 
 const MAIN_SESSION: &str = "33333333-3333-4333-8333-333333333333";
 
-const WHAT_IS_WORKED_OUT: [&str; 7] = [
+const DERIVED_TABLE_QUERIES: [&str; 7] = [
     "SELECT kind, tool_call_id, entered_with_message_id, context_number, round(entered_tokens, 6) AS entered,
             round(output_tokens, 6) AS output, round(carried_tokens, 6) AS carried, requests_carried,
             (SELECT group_concat(round(input_tokens + cache_write_5m_tokens + cache_read_tokens, 6))
@@ -23,8 +23,8 @@ const WHAT_IS_WORKED_OUT: [&str; 7] = [
     "SELECT tool_call_id, result_read_by_message_id FROM tool_call ORDER BY tool_call_id",
     "SELECT * FROM agent_run ORDER BY agent_id",
     "SELECT COUNT(*) AS spends FROM context_piece_spend",
-    "SELECT (SELECT COUNT(*) FROM agent_to_settle) + (SELECT COUNT(*) FROM agent_to_account)
-            + (SELECT COUNT(*) FROM launch_to_link) AS left_to_do",
+    "SELECT (SELECT COUNT(*) FROM pending_agent_run) + (SELECT COUNT(*) FROM pending_attribution)
+            + (SELECT COUNT(*) FROM pending_launch_link) AS left_to_do",
 ];
 
 struct Home {
@@ -70,8 +70,8 @@ impl Home {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn worked_out(&self) -> Vec<Value> {
-        WHAT_IS_WORKED_OUT
+    fn derived_rows(&self) -> Vec<Value> {
+        DERIVED_TABLE_QUERIES
             .iter()
             .map(|question| {
                 serde_json::from_str(&self.reeve(&["query", "--json", question])).unwrap()
@@ -92,10 +92,10 @@ impl Drop for Home {
 }
 
 fn assert_same(at_once: &Home, bit_by_bit: &Home) {
-    for ((question, expected), found) in WHAT_IS_WORKED_OUT
+    for ((question, expected), found) in DERIVED_TABLE_QUERIES
         .iter()
-        .zip(at_once.worked_out())
-        .zip(bit_by_bit.worked_out())
+        .zip(at_once.derived_rows())
+        .zip(bit_by_bit.derived_rows())
     {
         assert_eq!(expected, found, "{question}");
     }
@@ -108,7 +108,7 @@ fn copy_the_first_lines(from: &Path, to: &Path, line_count: usize) {
 }
 
 #[test]
-fn a_session_read_bit_by_bit_is_worked_out_as_if_read_at_once() {
+fn incremental_ingest_matches_full_ingest() {
     let at_once = Home::new("at-once");
     append(&at_once.transcript(".claude"), &turns("main", 0..130));
     append(&at_once.subagent_transcript(), &turns("helper", 130..200));
@@ -159,10 +159,10 @@ fn a_line_that_turns_up_late_is_counted_as_if_it_had_been_on_time() {
     late.watch_the_second_folder();
     late.reeve(&["parse"]);
     let folders_differ = "agent_run";
-    for ((question, expected), found) in WHAT_IS_WORKED_OUT
+    for ((question, expected), found) in DERIVED_TABLE_QUERIES
         .iter()
-        .zip(whole_session.worked_out())
-        .zip(late.worked_out())
+        .zip(whole_session.derived_rows())
+        .zip(late.derived_rows())
         .filter(|((question, _), _)| !question.contains(folders_differ))
     {
         assert_eq!(expected, found, "{question}");
@@ -170,11 +170,11 @@ fn a_line_that_turns_up_late_is_counted_as_if_it_had_been_on_time() {
 }
 
 #[test]
-fn a_copy_that_lags_behind_does_not_change_what_was_worked_out() {
+fn stale_copy_does_not_change_derived_tables() {
     let home = Home::new("lagging");
     append(&home.transcript(".claude"), &turns("main", 0..90));
     home.reeve(&["parse"]);
-    let before = home.reeve(&["query", "--json", "SELECT * FROM accounted_so_far"]);
+    let before = home.reeve(&["query", "--json", "SELECT * FROM attribution_checkpoint"]);
     copy_the_first_lines(
         &home.transcript(".claude"),
         &home.transcript(".claude-2"),
@@ -184,6 +184,6 @@ fn a_copy_that_lags_behind_does_not_change_what_was_worked_out() {
     home.reeve(&["parse"]);
     assert_eq!(
         before,
-        home.reeve(&["query", "--json", "SELECT * FROM accounted_so_far"])
+        home.reeve(&["query", "--json", "SELECT * FROM attribution_checkpoint"])
     );
 }

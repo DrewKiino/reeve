@@ -36,7 +36,7 @@ impl TranscriptWatch {
                 Ok(watching) => Some(watching),
                 Err(failure) => {
                     if !std::mem::replace(&mut self.said_that_it_cannot_watch, true) {
-                        eprintln!("reeve: its folders cannot be watched, so it looks through them every time: {failure}");
+                        eprintln!("reeve: its folders cannot be watched, so it scans them on every poll: {failure}");
                     }
                     None
                 }

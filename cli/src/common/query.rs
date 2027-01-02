@@ -5,16 +5,16 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Number, Value};
 
-use crate::common::kept_lines::LineUnpacker;
+use crate::common::raw_lines::LineDecompressor;
 
 pub struct Answer {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
 }
 
-pub fn ask(store_path: &Path, question: &str) -> Result<Answer, String> {
-    let connection = open_for_reading(store_path)?;
-    add_functions(&connection, store_path).map_err(describe_failure)?;
+pub fn ask(database_path: &Path, question: &str) -> Result<Answer, String> {
+    let connection = open_for_reading(database_path)?;
+    add_functions(&connection, database_path).map_err(describe_failure)?;
     let mut statement = connection.prepare(question).map_err(describe_failure)?;
     let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut rows = statement.query([]).map_err(describe_failure)?;
@@ -73,14 +73,14 @@ fn on_one_line(value: &Value) -> String {
     }
 }
 
-fn open_for_reading(store_path: &Path) -> Result<Connection, String> {
-    Connection::open_with_flags(store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| format!("{} cannot be read: {error}", store_path.display()))
+fn open_for_reading(database_path: &Path) -> Result<Connection, String> {
+    Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("{} cannot be read: {error}", database_path.display()))
 }
 
-fn add_functions(connection: &Connection, store_path: &Path) -> rusqlite::Result<()> {
+fn add_functions(connection: &Connection, database_path: &Path) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8;
-    let lines = KeptLines::of(store_path)?;
+    let lines = RawLines::of(database_path)?;
     connection.create_scalar_function("record_json", 1, flags, move |arguments| {
         arguments
             .get::<Option<i64>>(0)?
@@ -88,7 +88,7 @@ fn add_functions(connection: &Connection, store_path: &Path) -> rusqlite::Result
             .transpose()
             .map(Option::flatten)
     })?;
-    let lines = KeptLines::of(store_path)?;
+    let lines = RawLines::of(database_path)?;
     connection.create_scalar_function("tool_result", 1, flags, move |arguments| {
         arguments
             .get::<Option<String>>(0)?
@@ -98,24 +98,24 @@ fn add_functions(connection: &Connection, store_path: &Path) -> rusqlite::Result
     })
 }
 
-struct KeptLines {
+struct RawLines {
     connection: Connection,
-    line_unpacker: LineUnpacker,
+    line_decompressor: LineDecompressor,
 }
 
-impl KeptLines {
-    fn of(store_path: &Path) -> rusqlite::Result<KeptLines> {
-        Ok(KeptLines {
+impl RawLines {
+    fn of(database_path: &Path) -> rusqlite::Result<RawLines> {
+        Ok(RawLines {
             connection: Connection::open_with_flags(
-                PathBuf::from(store_path),
+                PathBuf::from(database_path),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?,
-            line_unpacker: LineUnpacker::default(),
+            line_decompressor: LineDecompressor::default(),
         })
     }
 
     fn record_json(&self, record_id: i64) -> rusqlite::Result<Option<String>> {
-        self.line_unpacker
+        self.line_decompressor
             .line_of_a_record(&self.connection, record_id)
             .map(|line| line.map(|line| String::from_utf8_lossy(&line).into_owned()))
             .map_err(|failure| rusqlite::Error::UserFunctionError(failure.into()))
@@ -167,5 +167,5 @@ fn json_value(value: ValueRef) -> Value {
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {
-    format!("the store could not answer: {error}")
+    format!("the database could not answer: {error}")
 }

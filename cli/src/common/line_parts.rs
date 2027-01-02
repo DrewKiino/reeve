@@ -1,4 +1,4 @@
-const SHORTEST_STRING_KEPT_APART: usize = 200;
+const MIN_EXTRACTED_STRING_LENGTH: usize = 200;
 const WHOLE_LINE: u8 = b'w';
 const LINE_WITH_PARTS_TAKEN_OUT: u8 = b'p';
 const PART_MARK: u8 = 1;
@@ -7,7 +7,7 @@ const ESCAPE: u8 = b'\\';
 
 pub fn take_long_strings_out(
     line: &[u8],
-    mut keep_part: impl FnMut(&[u8]) -> Result<i64, String>,
+    mut store_part: impl FnMut(&[u8]) -> Result<i64, String>,
 ) -> Result<Vec<u8>, String> {
     let mut skeleton = Vec::with_capacity(line.len().min(4096));
     if line.contains(&PART_MARK) {
@@ -27,8 +27,8 @@ pub fn take_long_strings_out(
         let Some(string_end) = end_of_the_string(line, string_start) else {
             break;
         };
-        if string_end - string_start >= SHORTEST_STRING_KEPT_APART {
-            let part_id = keep_part(&line[string_start..string_end])?;
+        if string_end - string_start >= MIN_EXTRACTED_STRING_LENGTH {
+            let part_id = store_part(&line[string_start..string_end])?;
             skeleton.extend_from_slice(&line[copied_to..string_start]);
             skeleton.push(PART_MARK);
             skeleton.extend_from_slice(part_id.to_string().as_bytes());
@@ -45,7 +45,7 @@ pub fn put_long_strings_back(
     mut part: impl FnMut(i64) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     let Some((form, rest)) = skeleton.split_first() else {
-        return Err("a kept line is empty where its form should be".to_owned());
+        return Err("a stored line has no format byte".to_owned());
     };
     if *form == WHOLE_LINE {
         return Ok(rest.to_vec());
@@ -62,7 +62,7 @@ pub fn put_long_strings_back(
         let part_id = std::str::from_utf8(&after_the_mark[..digits])
             .ok()
             .and_then(|digits| digits.parse().ok())
-            .ok_or("a kept line names no part after its mark")?;
+            .ok_or("a stored line has a part marker with no part id")?;
         line.extend_from_slice(&part(part_id)?);
         remaining = &after_the_mark[digits..];
     }

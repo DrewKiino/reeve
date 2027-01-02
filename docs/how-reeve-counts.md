@@ -20,13 +20,13 @@ Text matches by passage: a line together with the line before it, with line numb
 
 Reeve also records the files each call read or changed: the path given to Read, Edit and Write, and the paths in Bash commands that print or search files, write through a redirect, or run `sed -i`, `cp`, `mv`, `rm`, `tee` or `touch`. Two limits follow from that. A change made by a script the agent ran is not seen. The same file in two checkouts is two paths. On Windows, `C:\code\a.rs`, `C:/code/a.rs` and Git Bash's `/c/code/a.rs` are one path, kept as `C:/code/a.rs`.
 
-## What the store holds
+## The database
 
-The store keeps every line of every transcript it reads, so it holds sessions whose transcripts the harness has deleted. Reeve never changes a transcript. The other tables are made from the kept lines, and `reeve parse --rebuild` makes them again without the transcripts.
+The database keeps every line of every transcript it reads, so it holds sessions whose transcripts the harness has deleted. Reeve never changes a transcript. The other tables are derived from the stored lines, and `reeve parse --rebuild` rebuilds them without the transcripts.
 
-Keys, passwords and tokens in shapes reeve recognises are replaced with `[secret removed by reeve]` before a line is kept. A secret in any other shape is kept as it was written, so the store is as private as the transcripts are.
+Keys, passwords and tokens in shapes reeve recognises are replaced with `[secret removed by reeve]` before a line is stored. A secret in any other shape is stored as it was written, so the database is as private as the transcripts are.
 
-A store from an older layout is set aside beside the new one, as `reeve.sqlite.layout-N`, and never deleted.
+When the schema version changes, reeve rebuilds the derived tables from the stored lines in the same file. A database older than schema version 6 has no stored lines, so it is backed up as `reeve.sqlite.schema-vN` and a new one is created.
 
 | Table | One row for each |
 |---|---|
@@ -53,11 +53,11 @@ A store from an older layout is set aside beside the new one, as `reeve.sqlite.l
 | `attribution_check` | agent, with its token totals beside what was charged to pieces |
 | `transcript_file` | transcript file, with how far it has been read |
 | `record_type_count` | record type in a file, with how reeve handled it |
-| `accounted_so_far` | agent with a compaction, with its totals up to its last compaction |
+| `attribution_checkpoint` | agent with a compaction, with its totals up to its last compaction |
 | `seen_text` | line of text, or line with the one before it, that an agent read or wrote, as a digest |
 | `active_minute` | minute in which an agent wrote a line |
 
-After new lines, reeve works out an agent's tokens from its last compaction on, and compares only the tool results it has not compared yet, in the order it reads them. A line that turns up before the last compaction makes it work the agent out from the start. `agent_to_settle`, `agent_to_account` and `launch_to_link` list the work that waits.
+After new lines, reeve works out an agent's tokens from its last compaction on, and compares only the tool results it has not compared yet, in the order it reads them. A line that turns up before the last compaction makes it work the agent out from the start. `pending_agent_run`, `pending_attribution` and `pending_launch_link` list pending work.
 
 `message_search` is a full-text index of the messages. `tool_result(tool_call_id)` in a query gives the text a tool returned. These two questions list every agent under a session, and search what was said:
 
@@ -73,7 +73,7 @@ An active minute is a minute in which the agent wrote at least one line.
 
 Times are milliseconds since 1970 in UTC.
 
-A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized. A store that gained these columns in place leaves them empty on the tool calls it held before, meaning not measured, and fills them for every tool call read after. A session's table of tools shows each tool's results as text bytes, with how many pictures they held and their tokens beside it, and shows the whole size in bytes instead when any of that tool's results in the session was not measured.
+A tool result's size is kept three ways. `result_json_bytes` is the whole result as the transcript holds it, so a picture counts as its base64 text. `result_text_bytes` is the result without its pictures. `result_image_count` is how many pictures it holds, and `result_image_tokens` is what they cost, read from each picture's width and height in its header (PNG, JPEG, GIF or WebP): a picture is scaled down to fit a long edge of 1568 pixels and about 1.15 megapixels, then costs its width times its height over 750 tokens, rounded up. A picture whose size cannot be read is counted but adds no tokens, and `result_image_tokens` is empty when no picture in the result could be sized. A database that gained these columns in place leaves them empty on the tool calls it held before, meaning not measured, and fills them for every tool call read after. A session's table of tools shows each tool's results as text bytes, with how many pictures they held and their tokens beside it, and shows the whole size in bytes instead when any of that tool's results in the session was not measured.
 
 ## Charkol's tasks
 

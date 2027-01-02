@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::common::attribution::NewPieces;
-use crate::common::kept_lines::LineUnpacker;
+use crate::common::raw_lines::LineDecompressor;
 use crate::common::transcript_records::{
     AssistantRecord, ContentBlock, TextPart, UserRecord, WrittenInput,
 };
@@ -43,8 +43,8 @@ struct SeenContext {
     is_new: bool,
 }
 
-struct SeenText<'store> {
-    connection: &'store Connection,
+struct SeenText<'database> {
+    connection: &'database Connection,
     session_number: i64,
     holds_the_whole_session: bool,
     contexts: HashMap<(i64, i64), Option<SeenContext>>,
@@ -236,11 +236,11 @@ fn compare_in_order(
             &second.tool_call_id,
         ))
     });
-    let kept_lines = LineUnpacker::default();
-    let mut seen_text = seen_text_of(connection, session_id)?;
+    let raw_lines = LineDecompressor::default();
+    let mut seen_text = load_seen_text(connection, session_id)?;
     let mut mark_as_compared = connection
         .prepare_cached(
-            "INSERT INTO compared_text (tool_call_id, is_a_tool_result) VALUES (?1, ?2)",
+            "INSERT INTO compared_tool_call (tool_call_id, is_a_tool_result) VALUES (?1, ?2)",
         )
         .map_err(describe_failure)?;
     for text_entering in texts_entering {
@@ -250,7 +250,7 @@ fn compare_in_order(
                 text_entering.is_a_tool_result
             ])
             .map_err(describe_failure)?;
-        let Some(text) = kept_lines
+        let Some(text) = raw_lines
             .line_of_a_record(connection, text_entering.record_id)?
             .and_then(|line| text_that_entered(&line, &text_entering))
         else {
@@ -286,10 +286,10 @@ fn compare_in_order(
     seen_text.keep()
 }
 
-fn seen_text_of<'store>(
-    connection: &'store Connection,
+fn load_seen_text<'database>(
+    connection: &'database Connection,
     session_id: &str,
-) -> Result<SeenText<'store>, String> {
+) -> Result<SeenText<'database>, String> {
     let session_number: i64 = connection
         .prepare_cached("SELECT MIN(reader_number) FROM reader WHERE session_id = ?1")
         .and_then(|mut statement| statement.query_row(params![session_id], |row| row.get(0)))
@@ -310,7 +310,7 @@ fn seen_text_of<'store>(
 fn forget_what_was_compared(connection: &Connection, session_id: &str) -> Result<(), String> {
     for forgetting in [
         "DELETE FROM seen_text WHERE session_number = (SELECT MIN(reader_number) FROM reader WHERE session_id = ?1)",
-        "DELETE FROM compared_text WHERE tool_call_id IN (SELECT tool_call_id FROM tool_call WHERE session_id = ?1)",
+        "DELETE FROM compared_tool_call WHERE tool_call_id IN (SELECT tool_call_id FROM tool_call WHERE session_id = ?1)",
         "DELETE FROM result_reread WHERE session_id = ?1",
     ] {
         connection
@@ -356,9 +356,9 @@ fn texts_not_compared_yet(
              FROM context_piece
              JOIN tool_call ON tool_call.tool_call_id = context_piece.tool_call_id
              WHERE {which_pieces} AND +context_piece.kind IN (?3, ?4)
-               AND NOT EXISTS (SELECT 1 FROM compared_text
-                               WHERE compared_text.tool_call_id = context_piece.tool_call_id
-                                 AND compared_text.is_a_tool_result = (context_piece.kind = ?3))"
+               AND NOT EXISTS (SELECT 1 FROM compared_tool_call
+                               WHERE compared_tool_call.tool_call_id = context_piece.tool_call_id
+                                 AND compared_tool_call.is_a_tool_result = (context_piece.kind = ?3))"
         ))
         .map_err(describe_failure)?;
     let mut rows = statement
@@ -559,5 +559,5 @@ fn write_reread(
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {
-    format!("the store failed while measuring what was read again: {error}")
+    format!("the database failed while measuring what was read again: {error}")
 }

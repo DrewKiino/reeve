@@ -22,7 +22,7 @@ reeve serve
 
 Reeve reads every transcript in the Claude folders it watches, `~/.claude` to begin with, then shows the accounts at `http://127.0.0.1:7333`. Only this machine can open it. Each later run reads only what the transcripts have gained.
 
-`reeve parse` reads without serving. `--rebuild` makes every table again from the lines the store keeps, and `--store FILE` keeps the store somewhere else, which is `~/.reeve/reeve.sqlite` otherwise.
+`reeve parse` reads without serving. `--rebuild` rebuilds every table from the stored transcript lines, and `--database FILE` uses another database file instead of `~/.reeve/reeve.sqlite`.
 
 `reeve export tokens-per-agent` saves the overview's tokens per agent chart as a PNG, `tokens-per-agent.png` in this folder unless `--out FILE` names another.
 
@@ -34,7 +34,7 @@ reeve farm stop
 reeve status
 ```
 
-`farm start` looks for new lines every 10 seconds, and starts again after a restart. The system tells it which files changed, and it looks through every folder once in five minutes. `farm stop` turns that off until the next `farm start`. `status` shows whether the farm is on, the folders it watches, and how much of each is not read yet.
+`farm start` polls for new lines every 10 seconds, and starts again after a restart. The system tells it which files changed, and it scans every folder once in five minutes. `farm stop` turns that off until the next `farm start`. `status` shows whether the farm is on, the folders it watches, and how much of each is not read yet.
 
 ```
 reeve farm add ~/.claude-2 --name second
@@ -43,15 +43,15 @@ reeve farm remove second
 
 `farm add` watches another Claude folder. A session that is in two folders is kept once, and `agent_run.folders` names both.
 
-### Ask questions
+### Run queries
 
 ```
 reeve query "SELECT author, text FROM message ORDER BY at_ms DESC LIMIT 20"
 ```
 
-`--json` answers as JSON. A question cannot change the store. [What the store holds](docs/how-reeve-counts.md#what-the-store-holds) lists the tables.
+`--json` answers as JSON. Queries are read-only. [The database](docs/how-reeve-counts.md#the-database) lists the tables.
 
-`reeve check` rebuilds every transcript from the store and compares it with the file.
+`reeve check` rebuilds every transcript from the database and compares it with the file.
 
 ## What it shows
 
@@ -85,7 +85,7 @@ Every request sends the whole context again. So a 10K tool result read early cos
 
 ## More
 
-- [How reeve counts](docs/how-reeve-counts.md): the counting in full, and what the store holds.
+- [How reeve counts](docs/how-reeve-counts.md): the counting in full, and the database tables.
 - [The tests](docs/tests.md): every test reeve has measured, with each run's numbers.
 - [squire](https://github.com/DrewKiino/squire): launches Claude Code agents lean, built on what reeve measured.
 

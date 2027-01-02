@@ -3,9 +3,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::common::store::{
+use crate::common::database::{
     CharkolLineKey, CharkolRunFileProgress, CharkolTaskChangeRow, CharkolTaskFinishRow,
-    CharkolTaskTurnRow, Store,
+    CharkolTaskTurnRow, Database,
 };
 
 const RUN_FILE_EXTENSION: &str = "log";
@@ -48,25 +48,28 @@ type Fields<'line> = HashMap<&'line str, Option<String>>;
 struct MissingOrMalformedField;
 
 pub fn read_charkol_run_files(
-    store: &Store,
+    database: &Database,
     logs_folder: &Path,
 ) -> Result<CharkolRunFilesRead, String> {
     let run_files = run_files_in(logs_folder);
     let mut files_read = CharkolRunFilesRead::default();
     for run_file in &run_files {
-        store.begin()?;
-        match read_new_lines_of(store, run_file, &mut files_read) {
-            Ok(()) => store.commit()?,
+        database.begin()?;
+        match read_new_lines_of(database, run_file, &mut files_read) {
+            Ok(()) => database.commit()?,
             Err(failure) => {
-                store.roll_back();
+                database.roll_back();
                 return Err(failure);
             }
         }
     }
-    let runs_on_disk: BTreeSet<&str> = run_files.iter().map(|run_file| run_file.run.as_str()).collect();
-    for run in store.charkol_runs_read()? {
+    let runs_on_disk: BTreeSet<&str> = run_files
+        .iter()
+        .map(|run_file| run_file.run.as_str())
+        .collect();
+    for run in database.charkol_runs_read()? {
         if !runs_on_disk.contains(run.as_str()) {
-            store.forget_charkol_run_file(&run)?;
+            database.forget_charkol_run_file(&run)?;
             files_read.run_files_gone_since_the_last_parse.push(run);
         }
     }
@@ -82,7 +85,8 @@ fn run_files_in(logs_folder: &Path) -> Vec<RunFile> {
         .map(|entry| entry.path())
         .filter(|path| {
             path.extension().and_then(|extension| extension.to_str()) == Some(RUN_FILE_EXTENSION)
-                && path.file_name().and_then(|name| name.to_str()) != Some(ERRORS_FILE_BESIDE_THE_RUNS)
+                && path.file_name().and_then(|name| name.to_str())
+                    != Some(ERRORS_FILE_BESIDE_THE_RUNS)
                 && path.is_file()
         })
         .filter_map(|path| {
@@ -95,7 +99,7 @@ fn run_files_in(logs_folder: &Path) -> Vec<RunFile> {
 }
 
 fn read_new_lines_of(
-    store: &Store,
+    database: &Database,
     run_file: &RunFile,
     files_read: &mut CharkolRunFilesRead,
 ) -> Result<(), String> {
@@ -106,7 +110,7 @@ fn read_new_lines_of(
         .metadata()
         .map_err(|error| format!("{} cannot be measured: {error}", run_file.path.display()))?
         .len();
-    let mut progress = store.charkol_run_file_progress(&run_file.run)?;
+    let mut progress = database.charkol_run_file_progress(&run_file.run)?;
     if file_length < progress.bytes_read {
         progress = CharkolRunFileProgress {
             bytes_read: 0,
@@ -119,7 +123,12 @@ fn read_new_lines_of(
     let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
     reader
         .seek(SeekFrom::Start(progress.bytes_read))
-        .map_err(|error| format!("{} cannot be read from where the last parse stopped: {error}", run_file.path.display()))?;
+        .map_err(|error| {
+            format!(
+                "{} cannot be read from where the last parse stopped: {error}",
+                run_file.path.display()
+            )
+        })?;
     let lines_read_before = progress.lines_read;
     let mut line = Vec::new();
     loop {
@@ -136,7 +145,7 @@ fn read_new_lines_of(
             run: &run_file.run,
             line_number: progress.lines_read,
         };
-        match record_task_line(store, &key, &line[..line.len() - 1])? {
+        match record_task_line(database, &key, &line[..line.len() - 1])? {
             TaskLine::OfAnotherKind => {}
             TaskLine::CouldNotBeRead => files_read.task_lines_that_could_not_be_read += 1,
             TaskLine::Recorded(rows_added) => files_read.task_rows_added += rows_added,
@@ -147,10 +156,14 @@ fn read_new_lines_of(
         files_read.run_files_with_new_lines += 1;
         files_read.lines_added += lines_added;
     }
-    store.advance_charkol_run_file(&run_file.run, &progress)
+    database.advance_charkol_run_file(&run_file.run, &progress)
 }
 
-fn record_task_line(store: &Store, key: &CharkolLineKey, line: &[u8]) -> Result<TaskLine, String> {
+fn record_task_line(
+    database: &Database,
+    key: &CharkolLineKey,
+    line: &[u8],
+) -> Result<TaskLine, String> {
     let mut words = line.splitn(WORDS_BEFORE_THE_FIELDS + 1, |byte| *byte == FIELD_SEPARATOR);
     let Some(name) = words.nth(POSITION_OF_THE_LINE_NAME) else {
         return Ok(TaskLine::OfAnotherKind);
@@ -165,10 +178,10 @@ fn record_task_line(store: &Store, key: &CharkolLineKey, line: &[u8]) -> Result<
         return Ok(TaskLine::CouldNotBeRead);
     };
     let rows_added = match name {
-        TURN_LINE => record_turn(store, key, &fields),
-        FINISH_LINE => record_finish(store, key, &fields),
-        REVERT_LINE => record_change(store, key, &fields, REVERTED_CHANGE),
-        _ => record_change(store, key, &fields, REAPPLIED_CHANGE),
+        TURN_LINE => record_turn(database, key, &fields),
+        FINISH_LINE => record_finish(database, key, &fields),
+        REVERT_LINE => record_change(database, key, &fields, REVERTED_CHANGE),
+        _ => record_change(database, key, &fields, REAPPLIED_CHANGE),
     };
     match rows_added {
         Ok(rows_added) => rows_added.map(TaskLine::Recorded),
@@ -177,7 +190,7 @@ fn record_task_line(store: &Store, key: &CharkolLineKey, line: &[u8]) -> Result<
 }
 
 fn record_turn(
-    store: &Store,
+    database: &Database,
     key: &CharkolLineKey,
     fields: &Fields,
 ) -> Result<Result<u64, String>, MissingOrMalformedField> {
@@ -192,11 +205,11 @@ fn record_turn(
         reached: required(truth(fields, "reached")?)?,
         compactions: integer(fields, "compactions")?,
     };
-    Ok(store.insert_charkol_task_turn(key, &turn))
+    Ok(database.insert_charkol_task_turn(key, &turn))
 }
 
 fn record_finish(
-    store: &Store,
+    database: &Database,
     key: &CharkolLineKey,
     fields: &Fields,
 ) -> Result<Result<u64, String>, MissingOrMalformedField> {
@@ -208,11 +221,11 @@ fn record_finish(
         failed_because: text(fields, "failed_because"),
         at_ms: required(integer(fields, "at_ms")?)?,
     };
-    Ok(store.insert_charkol_task_finish(key, &finish))
+    Ok(database.insert_charkol_task_finish(key, &finish))
 }
 
 fn record_change(
-    store: &Store,
+    database: &Database,
     key: &CharkolLineKey,
     fields: &Fields,
     kind: &str,
@@ -222,7 +235,7 @@ fn record_change(
         kind,
         at_ms: required(integer(fields, "at_ms")?)?,
     };
-    Ok(store.insert_charkol_task_change(key, &change))
+    Ok(database.insert_charkol_task_change(key, &change))
 }
 
 fn required<T>(value: Option<T>) -> Result<T, MissingOrMalformedField> {
@@ -265,7 +278,10 @@ fn fields_of(field_text: &str) -> Option<Fields<'_>> {
             None => {
                 let word_end = after_the_key.find(' ').unwrap_or(after_the_key.len());
                 let word = &after_the_key[..word_end];
-                ((word != NO_VALUE).then(|| word.to_owned()), &after_the_key[word_end..])
+                (
+                    (word != NO_VALUE).then(|| word.to_owned()),
+                    &after_the_key[word_end..],
+                )
             }
         };
         fields.insert(key, value);

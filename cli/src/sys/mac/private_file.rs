@@ -5,7 +5,7 @@ use std::path::Path;
 
 const ONLY_THE_OWNER_READS_AND_WRITES: u32 = 0o600;
 
-pub fn keep_to_the_owner(path: &Path) -> io::Result<()> {
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     OpenOptions::new()
         .create(true)
         .append(true)

@@ -158,7 +158,7 @@ pub struct NewPieces {
     pub started_over: bool,
 }
 
-struct AccountedSoFar {
+struct AttributionCheckpoint {
     byte_offset: i64,
     context_number: u32,
     last_context_piece_id: i64,
@@ -178,9 +178,9 @@ struct Totals {
     growths_with_nothing_recorded: u32,
 }
 
-impl AccountedSoFar {
-    fn nothing() -> AccountedSoFar {
-        AccountedSoFar {
+impl AttributionCheckpoint {
+    fn nothing() -> AttributionCheckpoint {
+        AttributionCheckpoint {
             byte_offset: BEFORE_THE_FIRST_LINE,
             context_number: 0,
             last_context_piece_id: 0,
@@ -202,10 +202,10 @@ pub fn attribute_agent(
 ) -> Result<NewPieces, String> {
     let started_over = must_start_over(connection, agent_id)?;
     let mut so_far = if started_over {
-        forget_what_was_accounted(connection, agent_id)?;
-        AccountedSoFar::nothing()
+        delete_checkpoint(connection, agent_id)?;
+        AttributionCheckpoint::nothing()
     } else {
-        accounted_so_far(connection, agent_id)?.unwrap_or_else(AccountedSoFar::nothing)
+        attribution_checkpoint(connection, agent_id)?.unwrap_or_else(AttributionCheckpoint::nothing)
     };
     let new_pieces = NewPieces {
         agent_id: agent_id.to_owned(),
@@ -215,7 +215,7 @@ pub fn attribute_agent(
     clear_the_open_context(connection, agent_id, so_far.last_context_piece_id)?;
     while let Some(compaction) = next_compaction(connection, agent_id, so_far.byte_offset)? {
         so_far = attribute_a_context(connection, session_id, agent_id, &so_far, compaction)?;
-        remember_what_was_accounted(connection, agent_id, &so_far)?;
+        save_checkpoint(connection, agent_id, &so_far)?;
     }
     let with_the_open_context = attribute_a_context(
         connection,
@@ -232,9 +232,9 @@ fn attribute_a_context(
     connection: &Connection,
     session_id: &str,
     agent_id: &str,
-    so_far: &AccountedSoFar,
+    so_far: &AttributionCheckpoint,
     last_byte_offset: i64,
-) -> Result<AccountedSoFar, String> {
+) -> Result<AttributionCheckpoint, String> {
     let mut attribution = AgentAttribution {
         context_number: so_far.context_number,
         a_compaction_came_since_the_last_request: so_far.is_after_a_compaction(),
@@ -255,7 +255,7 @@ fn attribute_a_context(
     attribution.split_each_start_among_its_recorded_members();
     let attributed = attribution.write(connection, session_id, agent_id)?;
     let before = so_far.totals;
-    Ok(AccountedSoFar {
+    Ok(AttributionCheckpoint {
         byte_offset: last_byte_offset,
         context_number: attribution.context_number,
         last_context_piece_id: attributed
@@ -290,27 +290,27 @@ fn attribute_a_context(
 fn must_start_over(connection: &Connection, agent_id: &str) -> Result<bool, String> {
     connection
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM accounted_so_far WHERE agent_id = ?1 AND must_start_over = 1)",
+            "SELECT EXISTS (SELECT 1 FROM attribution_checkpoint WHERE agent_id = ?1 AND must_start_over = 1)",
         )
         .and_then(|mut statement| statement.query_row(params![agent_id], |row| row.get(0)))
         .map_err(describe_failure)
 }
 
-fn accounted_so_far(
+fn attribution_checkpoint(
     connection: &Connection,
     agent_id: &str,
-) -> Result<Option<AccountedSoFar>, String> {
+) -> Result<Option<AttributionCheckpoint>, String> {
     connection
         .prepare_cached(
             "SELECT byte_offset, context_number, last_context_piece_id, measured_text_tokens, measured_text_bytes,
                     requests, prompt_tokens, attributed_prompt_tokens, output_tokens, attributed_output_tokens,
                     shrinks_without_a_compaction, growths_with_nothing_recorded
-             FROM accounted_so_far WHERE agent_id = ?1",
+             FROM attribution_checkpoint WHERE agent_id = ?1",
         )
         .and_then(|mut statement| {
             statement
                 .query_row(params![agent_id], |row| {
-                    Ok(AccountedSoFar {
+                    Ok(AttributionCheckpoint {
                         byte_offset: row.get(0)?,
                         context_number: row.get(1)?,
                         last_context_piece_id: row.get(2)?,
@@ -332,14 +332,14 @@ fn accounted_so_far(
         .map_err(describe_failure)
 }
 
-fn remember_what_was_accounted(
+fn save_checkpoint(
     connection: &Connection,
     agent_id: &str,
-    so_far: &AccountedSoFar,
+    so_far: &AttributionCheckpoint,
 ) -> Result<(), String> {
     connection
         .prepare_cached(
-            "INSERT OR REPLACE INTO accounted_so_far (agent_id, must_start_over, byte_offset, context_number,
+            "INSERT OR REPLACE INTO attribution_checkpoint (agent_id, must_start_over, byte_offset, context_number,
              last_context_piece_id, measured_text_tokens, measured_text_bytes, requests, prompt_tokens,
              attributed_prompt_tokens, output_tokens, attributed_output_tokens, shrinks_without_a_compaction,
              growths_with_nothing_recorded)
@@ -366,9 +366,9 @@ fn remember_what_was_accounted(
         .map_err(describe_failure)
 }
 
-fn forget_what_was_accounted(connection: &Connection, agent_id: &str) -> Result<(), String> {
+fn delete_checkpoint(connection: &Connection, agent_id: &str) -> Result<(), String> {
     for forgetting in [
-        "DELETE FROM accounted_so_far WHERE agent_id = ?1",
+        "DELETE FROM attribution_checkpoint WHERE agent_id = ?1",
         "UPDATE tool_call SET result_read_by_message_id = NULL WHERE agent_id = ?1 AND result_read_by_message_id IS NOT NULL",
     ] {
         connection
@@ -415,7 +415,7 @@ fn write_the_check(
     connection: &Connection,
     session_id: &str,
     agent_id: &str,
-    accounted: &AccountedSoFar,
+    checkpoint: &AttributionCheckpoint,
 ) -> Result<(), String> {
     connection
         .prepare_cached(
@@ -427,14 +427,14 @@ fn write_the_check(
             statement.execute(params![
                 agent_id,
                 session_id,
-                accounted.totals.requests,
-                accounted.totals.prompt_tokens,
-                accounted.totals.attributed_prompt_tokens,
-                accounted.totals.output_tokens,
-                accounted.totals.attributed_output_tokens,
-                accounted.context_number,
-                accounted.totals.shrinks_without_a_compaction,
-                accounted.totals.growths_with_nothing_recorded
+                checkpoint.totals.requests,
+                checkpoint.totals.prompt_tokens,
+                checkpoint.totals.attributed_prompt_tokens,
+                checkpoint.totals.output_tokens,
+                checkpoint.totals.attributed_output_tokens,
+                checkpoint.context_number,
+                checkpoint.totals.shrinks_without_a_compaction,
+                checkpoint.totals.growths_with_nothing_recorded
             ])
         })
         .map(|_| ())
@@ -1043,5 +1043,5 @@ impl AgentAttribution {
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {
-    format!("the store failed while working out what each piece of context cost: {error}")
+    format!("the database failed while working out what each piece of context cost: {error}")
 }

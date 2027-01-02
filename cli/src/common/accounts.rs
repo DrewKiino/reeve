@@ -4,8 +4,8 @@ use rusqlite::types::Value as SqliteValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Params, Row, Statement};
 use serde_json::{json, Map, Number, Value};
 
-use crate::common::kept_lines::LineUnpacker;
 use crate::common::list_prices::{list_price_as_a_query_table, COST_OF_A_REQUEST_AT_LIST_PRICES};
+use crate::common::raw_lines::LineDecompressor;
 use crate::common::transcript_text::what_a_tool_call_did;
 
 const TOOLS_THAT_WAIT_ON_THE_PERSON: &str = "('AskUserQuestion', 'ExitPlanMode')";
@@ -178,13 +178,13 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    pub fn open(store_path: &Path) -> Result<Accounts, String> {
-        Connection::open_with_flags(store_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    pub fn open(database_path: &Path) -> Result<Accounts, String> {
+        Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map(|connection| Accounts { connection })
             .map_err(|error| {
                 format!(
                     "{} cannot be opened for reading: {error}",
-                    store_path.display()
+                    database_path.display()
                 )
             })
     }
@@ -330,7 +330,7 @@ impl Accounts {
 
     fn say_what_the_tool_call_did(
         &self,
-        kept_lines: &LineUnpacker,
+        raw_lines: &LineDecompressor,
         costly_tool_call: &mut Value,
     ) -> Result<(), String> {
         let Some(fields) = costly_tool_call.as_object_mut() else {
@@ -338,9 +338,7 @@ impl Accounts {
         };
         let call_record_id = fields.remove("call_record_id").and_then(|id| id.as_i64());
         let call_line = match call_record_id {
-            Some(call_record_id) => {
-                kept_lines.line_of_a_record(&self.connection, call_record_id)?
-            }
+            Some(call_record_id) => raw_lines.line_of_a_record(&self.connection, call_record_id)?,
             None => None,
         };
         let what_it_did = fields
@@ -645,9 +643,9 @@ impl Accounts {
              ORDER BY tokens DESC LIMIT 25",
             params![session_id],
         )?;
-        let kept_lines = LineUnpacker::default();
+        let raw_lines = LineDecompressor::default();
         for costly_tool_call in &mut costliest_tool_calls {
-            self.say_what_the_tool_call_did(&kept_lines, costly_tool_call)?;
+            self.say_what_the_tool_call_did(&raw_lines, costly_tool_call)?;
         }
         let attribution_check = self.one_row(
             "SELECT COUNT(*) AS agents, SUM(contexts) AS contexts,
@@ -861,5 +859,5 @@ fn json_value(sqlite_value: SqliteValue) -> Value {
 }
 
 fn describe_failure(error: rusqlite::Error) -> String {
-    format!("the store could not answer a question: {error}")
+    format!("the database could not answer a question: {error}")
 }

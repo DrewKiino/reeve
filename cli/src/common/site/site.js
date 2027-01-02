@@ -249,7 +249,7 @@ function seriesLegend() {
 
 function tokensPerAgentBody(chart) {
   if (chart.days.length === 0) {
-    return '<p class="page-note">No agents in the store yet.</p>';
+    return '<p class="page-note">No agents in the database yet.</p>';
   }
   const legend = `<ul class="legend">${chart.sessions
     .map(
@@ -302,7 +302,7 @@ async function redrawTokensPerAgentAtThisWidth() {
 function tokensPerDayChart(hours, chartWidth) {
   const days = tokensByLocalDay(hours);
   if (days.length === 0) {
-    return '<p class="page-note">No requests in the store for this yet.</p>';
+    return '<p class="page-note">No requests in the database for this yet.</p>';
   }
   const plot = plotArea(chartWidth);
   const ticks = axisTicks(Math.max(...days.map((day) => day.main_thread_tokens + day.subagent_tokens)));

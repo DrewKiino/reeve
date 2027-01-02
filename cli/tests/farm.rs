@@ -5,7 +5,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reeve::farm::have_a_transcript_read;
+use reeve::farm::ingest_transcript;
 use serde_json::{json, Value};
 
 const MAIN_SESSION: &str = "11111111-1111-4111-8111-111111111111";
@@ -194,7 +194,7 @@ fn a_session_that_launched_an_agent(home: &Home) {
 }
 
 #[test]
-fn every_line_can_be_rebuilt_from_the_store() {
+fn every_line_can_be_rebuilt_from_the_database() {
     let home = Home::new("rebuild");
     a_session_that_launched_an_agent(&home);
     let main_transcript = home.transcript(".claude", MAIN_SESSION);
@@ -229,7 +229,7 @@ fn every_line_can_be_rebuilt_from_the_store() {
 }
 
 #[test]
-fn secrets_never_reach_the_store() {
+fn secrets_never_reach_the_database() {
     let home = Home::new("secrets");
     let github = format!("ghp_{}", "a1B2".repeat(9));
     let key = format!("sk-ant-{}", "Zz9_".repeat(8));
@@ -250,12 +250,12 @@ fn secrets_never_reach_the_store() {
         .as_str()
         .unwrap()
         .to_owned();
-    for kept in [&text, &line] {
+    for stored in [&text, &line] {
         for secret in [github.as_str(), "hunter2hunter2", "pa55word", key.as_str()] {
-            assert!(!kept.contains(secret), "{kept}");
+            assert!(!stored.contains(secret), "{stored}");
         }
-        assert!(kept.contains("MAX_TOKEN=unlimited"));
-        assert!(kept.contains("task-ab12ab12ab12"));
+        assert!(stored.contains("MAX_TOKEN=unlimited"));
+        assert!(stored.contains("task-ab12ab12ab12"));
     }
     assert!(home
         .reeve_says(&["check"])
@@ -264,7 +264,7 @@ fn secrets_never_reach_the_store() {
 
 #[cfg(unix)]
 #[test]
-fn only_the_owner_can_read_the_store() {
+fn only_the_owner_can_read_the_database() {
     use std::os::unix::fs::PermissionsExt;
 
     let home = Home::new("private");
@@ -397,7 +397,7 @@ fn a_session_copied_to_a_second_folder_is_counted_once() {
 }
 
 #[test]
-fn the_tables_can_be_made_again_after_the_transcripts_are_gone() {
+fn rebuild_works_after_transcripts_are_deleted() {
     let home = Home::new("again");
     a_session_that_launched_an_agent(&home);
     home.reeve_says(&["parse"]);
@@ -423,7 +423,7 @@ fn the_tables_can_be_made_again_after_the_transcripts_are_gone() {
 }
 
 #[test]
-fn a_question_cannot_change_the_store() {
+fn query_is_read_only() {
     let home = Home::new("reading");
     a_session_that_launched_an_agent(&home);
     home.reeve_says(&["parse"]);
@@ -462,13 +462,13 @@ fn the_farm_reads_lines_as_they_are_written() {
         &home.transcript(".claude", MAIN_SESSION),
         &[json!({"type": "mode", "mode": "last"})],
     );
-    let store_path = home.folder.join(".reeve/reeve.sqlite");
-    have_a_transcript_read(&store_path, &home.transcript(".claude", MAIN_SESSION)).unwrap();
+    let database_path = home.folder.join(".reeve/reeve.sqlite");
+    ingest_transcript(&database_path, &home.transcript(".claude", MAIN_SESSION)).unwrap();
     assert_eq!(
         home.ask(
-            "SELECT COUNT(*) AS kept FROM record WHERE record_json(record_id) LIKE '%\"last\"%'"
+            "SELECT COUNT(*) AS stored FROM record WHERE record_json(record_id) LIKE '%\"last\"%'"
         ),
-        json!([{"kept": 1}])
+        json!([{"stored": 1}])
     );
     assert!(home
         .reeve_says(&["parse"])
@@ -522,12 +522,18 @@ fn the_farm_finds_a_session_in_a_folder_made_while_it_runs() {
     );
     arrived("a new session");
     drop(farm);
-    let accounted = format!(
-        "SELECT COUNT(*) AS accounted FROM attribution_check WHERE agent_id = '{new_session}'"
+    let attribution_count = format!(
+        "SELECT COUNT(*) AS attribution_count FROM attribution_check WHERE agent_id = '{new_session}'"
     );
-    assert_eq!(home.ask(&accounted), json!([{"accounted": 0}]));
+    assert_eq!(
+        home.ask(&attribution_count),
+        json!([{"attribution_count": 0}])
+    );
     home.reeve_says(&["parse"]);
-    assert_eq!(home.ask(&accounted), json!([{"accounted": 1}]));
+    assert_eq!(
+        home.ask(&attribution_count),
+        json!([{"attribution_count": 1}])
+    );
 }
 
 #[test]
@@ -535,8 +541,8 @@ fn lines_added_while_the_check_runs_are_not_differences() {
     let home = Home::new("check-while-writing");
     a_session_that_launched_an_agent(&home);
     home.reeve_says(&["parse"]);
-    let store = rusqlite::Connection::open(home.folder.join(".reeve/reeve.sqlite")).unwrap();
-    let transcripts_with_lines_past_the_length_noted = store
+    let database = rusqlite::Connection::open(home.folder.join(".reeve/reeve.sqlite")).unwrap();
+    let transcripts_with_lines_past_the_length_noted = database
         .execute(
             "UPDATE transcript_file SET bytes_read = (
                  SELECT MAX(byte_offset) FROM transcript_line
@@ -546,4 +552,20 @@ fn lines_added_while_the_check_runs_are_not_differences() {
         .unwrap();
     assert_eq!(transcripts_with_lines_past_the_length_noted, 2);
     assert!(home.reeve_says(&["check"]).contains("0 lines differ"));
+}
+
+#[test]
+fn the_old_store_flag_still_names_the_database() {
+    let home = Home::new("old-flag");
+    a_session_that_launched_an_agent(&home);
+    home.reeve_says(&["parse"]);
+    let database_path = home.folder.join(".reeve/reeve.sqlite");
+    let count = [
+        "query",
+        "--json",
+        "SELECT COUNT(*) AS messages FROM message",
+    ];
+    let mut arguments = vec!["--store", database_path.to_str().unwrap()];
+    arguments.extend(count);
+    assert_eq!(home.reeve_says(&arguments), home.reeve_says(&count));
 }

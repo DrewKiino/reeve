@@ -8,51 +8,51 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::common::claude_folders::{add_claude_folder, claude_folders};
-use crate::common::default_places::{path_under_home, usual_store_path};
+use crate::common::database::{Database, PendingAttribution};
+use crate::common::default_paths::{default_database_path, path_under_home};
 use crate::common::parse_run::{
-    account_for, keep_new_lines, make_the_tables_again, read_every_run_file,
-    read_new_transcript_lines, settle, ParseRun,
+    attribute_agents, ingest_new_lines, read_every_run_file, read_new_transcript_lines,
+    rebuild_derived_tables, update_launches_and_agent_runs, ParseRun,
 };
-use crate::common::store::{AwaitingAccounting, Store};
 use crate::common::transcript_files::{
     transcript_files_at, transcript_files_under, TranscriptFile,
 };
 use crate::common::transcript_watch::TranscriptWatch;
-use crate::common::writing_turn::{beside_the_store, WritingTurn};
-use crate::sys::{is_set_to_run, run_from_now_on, stop_running, BackgroundJob};
+use crate::common::write_lock::{database_sibling_path, WriteLock};
+use crate::sys::{install_and_start, is_installed, stop_and_uninstall, BackgroundJob};
 
-const CLAUDE_FOLDER_WATCHED_FROM_THE_START: &str = ".claude";
-const TIME_BETWEEN_LOOKS: Duration = Duration::from_secs(10);
-const TIME_BETWEEN_CHECKS_FOR_A_STOP: Duration = Duration::from_secs(2);
-const TIME_BETWEEN_FULL_LOOKS: Duration = Duration::from_secs(5 * 60);
-const MOST_FILES_CHECKED_AT_EVERY_LOOK: usize = 10;
-const TIME_BETWEEN_NOTES: Duration = Duration::from_secs(10);
-const TIME_BETWEEN_SETTLINGS: Duration = Duration::from_secs(10);
-const QUIET_BEFORE_ACCOUNTING: Duration = Duration::from_secs(60);
-const LONGEST_WITHOUT_ACCOUNTING: Duration = Duration::from_secs(15 * 60);
-const TIME_BEFORE_A_FAILED_FILE_IS_TRIED_AGAIN: Duration = Duration::from_secs(60);
-const LONGEST_WAIT_FOR_THE_FARM: Duration = Duration::from_secs(20);
-const TIME_BETWEEN_CHECKS_ON_THE_FARM: Duration = Duration::from_millis(250);
-const FARM_NOTE_SUFFIX: &str = ".farm.json";
+const DEFAULT_CLAUDE_FOLDER: &str = ".claude";
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const STOP_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const MAX_RECENT_FILES: usize = 10;
+const STATUS_WRITE_INTERVAL: Duration = Duration::from_secs(10);
+const AGENT_RUN_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
+const ATTRIBUTION_DEBOUNCE: Duration = Duration::from_secs(60);
+const ATTRIBUTION_MAX_DELAY: Duration = Duration::from_secs(15 * 60);
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const FARM_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const FARM_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const FARM_STATUS_FILE_SUFFIX: &str = ".farm.json";
 const FARM_LOG_SUFFIX: &str = ".farm.log";
 const JOB_NAME: &str = "dev.reeve.farm";
 
 #[derive(Serialize, Deserialize)]
-struct FarmNote {
+struct FarmStatusFile {
     process_id: u32,
-    last_look_ms: u64,
+    last_poll_ms: u64,
 }
 
-struct WaitingForAccounting {
+struct QueuedAttribution {
     session_id: String,
     since: Instant,
     last_growth: Instant,
 }
 
 pub struct FarmStatus {
-    pub is_set_to_run: bool,
+    pub is_installed: bool,
     pub is_running: bool,
-    pub last_look_ms: Option<u64>,
+    pub last_poll_ms: Option<u64>,
     pub folders: Vec<FolderStatus>,
 }
 
@@ -63,227 +63,227 @@ pub struct FolderStatus {
     pub bytes_not_read_yet: u64,
 }
 
-pub fn watch_the_usual_folder_when_none_is(store: &Store) -> Result<(), String> {
-    if claude_folders(store)?.is_empty() {
-        let usual_folder = path_under_home(CLAUDE_FOLDER_WATCHED_FROM_THE_START)?;
-        if usual_folder.is_dir() {
-            add_claude_folder(store, &usual_folder, None)?;
+pub fn ensure_default_folder_watched(database: &Database) -> Result<(), String> {
+    if claude_folders(database)?.is_empty() {
+        let default_folder = path_under_home(DEFAULT_CLAUDE_FOLDER)?;
+        if default_folder.is_dir() {
+            add_claude_folder(database, &default_folder, None)?;
         }
     }
     Ok(())
 }
 
-pub fn start_farm(store_path: &Path) -> Result<(), String> {
-    watch_the_usual_folder_when_none_is(&Store::open(store_path)?.store)?;
-    run_from_now_on(&background_job(store_path)?)
+pub fn start_farm(database_path: &Path) -> Result<(), String> {
+    ensure_default_folder_watched(&Database::open(database_path)?.database)?;
+    install_and_start(&background_job(database_path)?)
 }
 
-pub fn stop_farm(store_path: &Path) -> Result<(), String> {
-    stop_running(&background_job(store_path)?)
+pub fn stop_farm(database_path: &Path) -> Result<(), String> {
+    stop_and_uninstall(&background_job(database_path)?)
 }
 
-pub fn farm_log(store_path: &Path) -> PathBuf {
-    beside_the_store(store_path, FARM_LOG_SUFFIX)
+pub fn farm_log(database_path: &Path) -> PathBuf {
+    database_sibling_path(database_path, FARM_LOG_SUFFIX)
 }
 
-fn background_job(store_path: &Path) -> Result<BackgroundJob, String> {
+fn background_job(database_path: &Path) -> Result<BackgroundJob, String> {
     let program = std::env::current_exe()
         .map_err(|error| format!("reeve cannot find its own program: {error}"))?;
-    let is_the_usual_store = usual_store_path()? == store_path;
-    let name = if is_the_usual_store {
+    let is_default_database = default_database_path()? == database_path;
+    let name = if is_default_database {
         JOB_NAME.to_owned()
     } else {
-        let store_digest = blake3::hash(store_path.display().to_string().as_bytes());
-        format!("{JOB_NAME}.{}", &store_digest.to_hex()[..12])
+        let database_digest = blake3::hash(database_path.display().to_string().as_bytes());
+        format!("{JOB_NAME}.{}", &database_digest.to_hex()[..12])
     };
     Ok(BackgroundJob {
         name,
         program,
         arguments: vec![
-            "--store".to_owned(),
-            store_path.display().to_string(),
+            "--database".to_owned(),
+            database_path.display().to_string(),
             "farm".to_owned(),
             "run".to_owned(),
         ],
-        log_path: farm_log(store_path),
-        stop_request_path: beside_the_store(store_path, ".farm-stop"),
+        log_path: farm_log(database_path),
+        stop_request_path: database_sibling_path(database_path, ".farm-stop"),
     })
 }
 
-pub fn run_farm(store_path: &Path) -> Result<(), String> {
-    let _turn =
-        WritingTurn::take(store_path)?.ok_or("another reeve is already writing to this store")?;
-    let stop_request_path = background_job(store_path)?.stop_request_path;
+pub fn run_farm(database_path: &Path) -> Result<(), String> {
+    let _lock = WriteLock::take(database_path)?
+        .ok_or("another reeve is already writing to this database")?;
+    let stop_request_path = background_job(database_path)?.stop_request_path;
     let _ = fs::remove_file(&stop_request_path);
-    let opened = Store::open(store_path)?;
-    if opened.must_make_its_tables_again {
-        make_the_tables_again(&opened.store)?;
+    let opened = Database::open(database_path)?;
+    if opened.needs_rebuild {
+        rebuild_derived_tables(&opened.database)?;
     }
     let mut farm = Farm {
-        store: &opened.store,
-        store_path,
+        database: &opened.database,
+        database_path,
         watch: TranscriptWatch::default(),
         lengths_read: HashMap::new(),
-        newest_files: VecDeque::new(),
+        recent_files: VecDeque::new(),
         waiting: HashMap::new(),
-        must_settle: true,
-        last_full_look: None,
-        last_settling: None,
-        last_note: None,
+        agent_runs_stale: true,
+        last_full_scan: None,
+        last_agent_run_update: None,
+        last_status_write: None,
         last_failure: None,
     };
-    farm.go_by_what_the_store_holds()?;
+    farm.reload_from_database()?;
     while !stop_request_path.exists() {
-        farm.look()?;
-        let looked = Instant::now();
-        while looked.elapsed() < TIME_BETWEEN_LOOKS && !stop_request_path.exists() {
-            thread::sleep(TIME_BETWEEN_CHECKS_FOR_A_STOP);
+        farm.poll()?;
+        let polled_at = Instant::now();
+        while polled_at.elapsed() < POLL_INTERVAL && !stop_request_path.exists() {
+            thread::sleep(STOP_CHECK_INTERVAL);
         }
     }
     Ok(())
 }
 
-pub fn have_a_transcript_read(store_path: &Path, transcript: &Path) -> Result<(), String> {
+pub fn ingest_transcript(database_path: &Path, transcript: &Path) -> Result<(), String> {
     let transcript = &fs::canonicalize(transcript)
         .map_err(|error| format!("{} cannot be read: {error}", transcript.display()))?;
     let started = Instant::now();
     loop {
-        if let Some(_turn) = WritingTurn::take(store_path)? {
-            let opened = Store::open(store_path)?;
-            if opened.must_make_its_tables_again {
-                make_the_tables_again(&opened.store)?;
+        if let Some(_lock) = WriteLock::take(database_path)? {
+            let opened = Database::open(database_path)?;
+            if opened.needs_rebuild {
+                rebuild_derived_tables(&opened.database)?;
             }
-            read_new_transcript_lines(&opened.store, &[transcript.to_owned()])?;
+            read_new_transcript_lines(&opened.database, &[transcript.to_owned()])?;
             return Ok(());
         }
-        if holds_every_line_of(store_path, transcript).unwrap_or(false) {
+        if is_fully_ingested(database_path, transcript).unwrap_or(false) {
             return Ok(());
         }
-        if started.elapsed() >= LONGEST_WAIT_FOR_THE_FARM {
+        if started.elapsed() >= FARM_WAIT_TIMEOUT {
             return Err(format!(
                 "the farm has not read {} yet; `reeve status` shows the folders it watches",
                 transcript.display()
             ));
         }
-        thread::sleep(TIME_BETWEEN_CHECKS_ON_THE_FARM);
+        thread::sleep(FARM_WAIT_POLL_INTERVAL);
     }
 }
 
-fn holds_every_line_of(store_path: &Path, transcript: &Path) -> Result<bool, String> {
+fn is_fully_ingested(database_path: &Path, transcript: &Path) -> Result<bool, String> {
     let length = fs::metadata(transcript)
         .map_err(|error| format!("{} cannot be measured: {error}", transcript.display()))?
         .len();
-    let bytes_read = Store::open(store_path)?
-        .store
-        .bytes_read_of(&transcript.display().to_string())?;
+    let bytes_read = Database::open(database_path)?
+        .database
+        .bytes_read_for(&transcript.display().to_string())?;
     Ok(bytes_read.is_some_and(|bytes_read| bytes_read >= length))
 }
 
 struct Farm<'farm> {
-    store: &'farm Store,
-    store_path: &'farm Path,
+    database: &'farm Database,
+    database_path: &'farm Path,
     watch: TranscriptWatch,
     lengths_read: HashMap<PathBuf, u64>,
-    newest_files: VecDeque<PathBuf>,
-    waiting: HashMap<String, WaitingForAccounting>,
-    must_settle: bool,
-    last_full_look: Option<Instant>,
-    last_settling: Option<Instant>,
-    last_note: Option<Instant>,
+    recent_files: VecDeque<PathBuf>,
+    waiting: HashMap<String, QueuedAttribution>,
+    agent_runs_stale: bool,
+    last_full_scan: Option<Instant>,
+    last_agent_run_update: Option<Instant>,
+    last_status_write: Option<Instant>,
     last_failure: Option<Instant>,
 }
 
 impl Farm<'_> {
-    fn go_by_what_the_store_holds(&mut self) -> Result<(), String> {
+    fn reload_from_database(&mut self) -> Result<(), String> {
         self.lengths_read = self
-            .store
+            .database
             .bytes_read_by_path()?
             .into_iter()
             .map(|(path, bytes_read)| (PathBuf::from(path), bytes_read))
             .collect();
-        self.last_full_look = None;
+        self.last_full_scan = None;
         let now = Instant::now();
-        for agent in self.store.agents_awaiting_accounting()? {
-            self.await_accounting(agent, now);
+        for agent in self.database.pending_attributions()? {
+            self.queue_attribution(agent, now);
         }
         Ok(())
     }
 
-    fn look(&mut self) -> Result<(), String> {
+    fn poll(&mut self) -> Result<(), String> {
         if self
             .last_failure
-            .is_some_and(|failure| failure.elapsed() >= TIME_BEFORE_A_FAILED_FILE_IS_TRIED_AGAIN)
+            .is_some_and(|failure| failure.elapsed() >= RETRY_DELAY)
         {
-            self.go_by_what_the_store_holds()?;
-            self.must_settle = true;
+            self.reload_from_database()?;
+            self.agent_runs_stale = true;
             self.last_failure = None;
         }
         let mut run = ParseRun::default();
-        let grown_files = self.files_that_grew(&mut run)?;
+        let grown_files = self.find_grown_files(&mut run)?;
         if !grown_files.is_empty() {
-            let agents = keep_new_lines(self.store, &grown_files, &mut run)?;
+            let agents = ingest_new_lines(self.database, &grown_files, &mut run)?;
             let now = Instant::now();
             for agent in agents {
-                self.await_accounting(agent, now);
+                self.queue_attribution(agent, now);
             }
-            self.must_settle = true;
+            self.agent_runs_stale = true;
         }
-        self.settle_when_due(&mut run);
-        self.account_when_due(&mut run);
+        self.update_agent_runs_when_due(&mut run);
+        self.run_due_attribution(&mut run);
         if run.files_that_failed > 0 {
             self.last_failure = Some(Instant::now());
         }
-        self.leave_a_note();
+        self.write_status_file();
         Ok(())
     }
 
-    fn await_accounting(&mut self, agent: AwaitingAccounting, now: Instant) {
+    fn queue_attribution(&mut self, agent: PendingAttribution, now: Instant) {
         self.waiting
             .entry(agent.agent_id)
             .and_modify(|waiting| waiting.last_growth = now)
-            .or_insert(WaitingForAccounting {
+            .or_insert(QueuedAttribution {
                 session_id: agent.session_id,
                 since: now,
                 last_growth: now,
             });
     }
 
-    fn files_that_grew(&mut self, run: &mut ParseRun) -> Result<Vec<TranscriptFile>, String> {
-        let folders: Vec<PathBuf> = claude_folders(self.store)?
+    fn find_grown_files(&mut self, run: &mut ParseRun) -> Result<Vec<TranscriptFile>, String> {
+        let folders: Vec<PathBuf> = claude_folders(self.database)?
             .into_iter()
             .map(|folder| folder.transcripts_folder)
             .filter(|folder| folder.is_dir())
             .collect();
         let changes = self.watch.changes_in(&folders);
-        let must_look_everywhere = changes.some_may_be_missing
+        let needs_full_scan = changes.some_may_be_missing
             || self
-                .last_full_look
-                .is_none_or(|full_look| full_look.elapsed() >= TIME_BETWEEN_FULL_LOOKS);
-        if must_look_everywhere {
-            read_every_run_file(self.store, run);
-            self.must_settle = true;
-            self.last_full_look = Some(Instant::now());
+                .last_full_scan
+                .is_none_or(|last_scan| last_scan.elapsed() >= FULL_SCAN_INTERVAL);
+        if needs_full_scan {
+            read_every_run_file(self.database, run);
+            self.agent_runs_stale = true;
+            self.last_full_scan = Some(Instant::now());
             let every_file = transcript_files_under(&folders)?;
-            self.newest_files = newest_of(&every_file);
-            return Ok(self.those_that_grew(every_file));
+            self.recent_files = most_recent_files(&every_file);
+            return Ok(self.filter_grown_files(every_file));
         }
         let files_to_check: BTreeMap<PathBuf, TranscriptFile> = changes
             .paths
             .iter()
-            .chain(&self.newest_files)
+            .chain(&self.recent_files)
             .flat_map(|path| transcript_files_at(path))
             .map(|transcript_file| (transcript_file.path.clone(), transcript_file))
             .collect();
-        let grown_files = self.those_that_grew(files_to_check.into_values().collect());
+        let grown_files = self.filter_grown_files(files_to_check.into_values().collect());
         for grown_file in &grown_files {
-            self.newest_files.retain(|path| *path != grown_file.path);
-            self.newest_files.push_front(grown_file.path.clone());
+            self.recent_files.retain(|path| *path != grown_file.path);
+            self.recent_files.push_front(grown_file.path.clone());
         }
-        self.newest_files.truncate(MOST_FILES_CHECKED_AT_EVERY_LOOK);
+        self.recent_files.truncate(MAX_RECENT_FILES);
         Ok(grown_files)
     }
 
-    fn those_that_grew(&mut self, transcript_files: Vec<TranscriptFile>) -> Vec<TranscriptFile> {
+    fn filter_grown_files(&mut self, transcript_files: Vec<TranscriptFile>) -> Vec<TranscriptFile> {
         transcript_files
             .into_iter()
             .filter(|transcript_file| {
@@ -296,55 +296,58 @@ impl Farm<'_> {
             .collect()
     }
 
-    fn settle_when_due(&mut self, run: &mut ParseRun) {
+    fn update_agent_runs_when_due(&mut self, run: &mut ParseRun) {
         let is_due = self
-            .last_settling
-            .is_none_or(|settling| settling.elapsed() >= TIME_BETWEEN_SETTLINGS);
-        if self.must_settle && is_due {
-            settle(self.store, run);
-            self.must_settle = false;
-            self.last_settling = Some(Instant::now());
+            .last_agent_run_update
+            .is_none_or(|last_update| last_update.elapsed() >= AGENT_RUN_UPDATE_INTERVAL);
+        if self.agent_runs_stale && is_due {
+            update_launches_and_agent_runs(self.database, run);
+            self.agent_runs_stale = false;
+            self.last_agent_run_update = Some(Instant::now());
         }
     }
 
-    fn account_when_due(&mut self, run: &mut ParseRun) {
+    fn run_due_attribution(&mut self, run: &mut ParseRun) {
         let (due, still_waiting) =
             std::mem::take(&mut self.waiting)
                 .into_iter()
                 .partition(|(_, waiting)| {
-                    waiting.last_growth.elapsed() >= QUIET_BEFORE_ACCOUNTING
-                        || waiting.since.elapsed() >= LONGEST_WITHOUT_ACCOUNTING
+                    waiting.last_growth.elapsed() >= ATTRIBUTION_DEBOUNCE
+                        || waiting.since.elapsed() >= ATTRIBUTION_MAX_DELAY
                 });
         self.waiting = still_waiting;
         let agents = due
             .into_iter()
-            .map(|(agent_id, waiting)| AwaitingAccounting {
+            .map(|(agent_id, waiting)| PendingAttribution {
                 session_id: waiting.session_id,
                 agent_id,
             })
             .collect();
-        account_for(self.store, agents, run);
+        attribute_agents(self.database, agents, run);
     }
 
-    fn leave_a_note(&mut self) {
+    fn write_status_file(&mut self) {
         if self
-            .last_note
-            .is_some_and(|note| note.elapsed() < TIME_BETWEEN_NOTES)
+            .last_status_write
+            .is_some_and(|note| note.elapsed() < STATUS_WRITE_INTERVAL)
         {
             return;
         }
-        let note = FarmNote {
+        let note = FarmStatusFile {
             process_id: std::process::id(),
-            last_look_ms: milliseconds_since_1970(),
+            last_poll_ms: milliseconds_since_1970(),
         };
         if let Ok(note) = serde_json::to_vec(&note) {
-            let _ = fs::write(beside_the_store(self.store_path, FARM_NOTE_SUFFIX), note);
+            let _ = fs::write(
+                database_sibling_path(self.database_path, FARM_STATUS_FILE_SUFFIX),
+                note,
+            );
         }
-        self.last_note = Some(Instant::now());
+        self.last_status_write = Some(Instant::now());
     }
 }
 
-fn newest_of(transcript_files: &[TranscriptFile]) -> VecDeque<PathBuf> {
+fn most_recent_files(transcript_files: &[TranscriptFile]) -> VecDeque<PathBuf> {
     let mut paths_by_age: Vec<(Reverse<SystemTime>, &PathBuf)> = transcript_files
         .iter()
         .filter_map(|transcript_file| {
@@ -355,22 +358,25 @@ fn newest_of(transcript_files: &[TranscriptFile]) -> VecDeque<PathBuf> {
     paths_by_age.sort_unstable();
     paths_by_age
         .into_iter()
-        .take(MOST_FILES_CHECKED_AT_EVERY_LOOK)
+        .take(MAX_RECENT_FILES)
         .map(|(_, path)| path.clone())
         .collect()
 }
 
-pub fn farm_status(store_path: &Path) -> Result<FarmStatus, String> {
-    let is_running = WritingTurn::take(store_path)?.is_none();
-    let last_look_ms = fs::read(beside_the_store(store_path, FARM_NOTE_SUFFIX))
-        .ok()
-        .and_then(|note| serde_json::from_slice::<FarmNote>(&note).ok())
-        .map(|note| note.last_look_ms);
+pub fn farm_status(database_path: &Path) -> Result<FarmStatus, String> {
+    let is_running = WriteLock::take(database_path)?.is_none();
+    let last_poll_ms = fs::read(database_sibling_path(
+        database_path,
+        FARM_STATUS_FILE_SUFFIX,
+    ))
+    .ok()
+    .and_then(|note| serde_json::from_slice::<FarmStatusFile>(&note).ok())
+    .map(|note| note.last_poll_ms);
     let mut folders = Vec::new();
-    if store_path.exists() {
-        let store = Store::open(store_path)?.store;
-        let bytes_read = store.bytes_read_by_path()?;
-        for folder in claude_folders(&store)? {
+    if database_path.exists() {
+        let database = Database::open(database_path)?.database;
+        let bytes_read = database.bytes_read_by_path()?;
+        for folder in claude_folders(&database)? {
             let transcript_files = if folder.transcripts_folder.is_dir() {
                 transcript_files_under(std::slice::from_ref(&folder.transcripts_folder))?
             } else {
@@ -397,9 +403,9 @@ pub fn farm_status(store_path: &Path) -> Result<FarmStatus, String> {
         }
     }
     Ok(FarmStatus {
-        is_set_to_run: is_set_to_run(&background_job(store_path)?),
+        is_installed: is_installed(&background_job(database_path)?),
         is_running,
-        last_look_ms,
+        last_poll_ms,
         folders,
     })
 }

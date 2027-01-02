@@ -15,7 +15,7 @@ pub struct BackgroundJob {
     pub stop_request_path: PathBuf,
 }
 
-pub fn run_from_now_on(job: &BackgroundJob) -> Result<(), String> {
+pub fn install_and_start(job: &BackgroundJob) -> Result<(), String> {
     let _ = fs::remove_file(&job.stop_request_path);
     let command_line: Vec<String> = std::iter::once(job.program.display().to_string())
         .chain(job.arguments.iter().cloned())
@@ -45,8 +45,8 @@ pub fn run_from_now_on(job: &BackgroundJob) -> Result<(), String> {
         .map_err(|error| format!("reeve cannot start in the background: {error}"))
 }
 
-pub fn stop_running(job: &BackgroundJob) -> Result<(), String> {
-    if is_set_to_run(job) {
+pub fn stop_and_uninstall(job: &BackgroundJob) -> Result<(), String> {
+    if is_installed(job) {
         reg(&[
             "delete",
             KEY_OF_PROGRAMS_STARTED_AT_SIGN_IN,
@@ -63,7 +63,7 @@ pub fn stop_running(job: &BackgroundJob) -> Result<(), String> {
     })
 }
 
-pub fn is_set_to_run(job: &BackgroundJob) -> bool {
+pub fn is_installed(job: &BackgroundJob) -> bool {
     reg(&["query", KEY_OF_PROGRAMS_STARTED_AT_SIGN_IN, "/v", &job.name]).is_ok()
 }
 

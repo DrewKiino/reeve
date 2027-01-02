@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::home_folder;
 
 const LAUNCH_AGENTS_FOLDER_UNDER_HOME: &str = "Library/LaunchAgents";
-const TIMES_TO_TRY_LOADING: u32 = 10;
-const TIME_BETWEEN_TRIES: Duration = Duration::from_millis(500);
+const MAX_LOAD_ATTEMPTS: u32 = 10;
+const LOAD_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 pub struct BackgroundJob {
     pub name: String,
@@ -18,7 +18,7 @@ pub struct BackgroundJob {
     pub stop_request_path: PathBuf,
 }
 
-pub fn run_from_now_on(job: &BackgroundJob) -> Result<(), String> {
+pub fn install_and_start(job: &BackgroundJob) -> Result<(), String> {
     let plist_path = plist_path(job)?;
     if let Some(folder) = plist_path.parent() {
         fs::create_dir_all(folder)
@@ -29,18 +29,18 @@ pub fn run_from_now_on(job: &BackgroundJob) -> Result<(), String> {
     let domain = domain_of_this_user()?;
     let _ = launchctl(&["bootout", &format!("{domain}/{}", job.name)]);
     let mut last_failure = String::new();
-    for _ in 0..TIMES_TO_TRY_LOADING {
+    for _ in 0..MAX_LOAD_ATTEMPTS {
         match launchctl(&["bootstrap", &domain, &plist_path.display().to_string()]) {
             Ok(()) => return Ok(()),
             Err(failure) => last_failure = failure,
         }
-        thread::sleep(TIME_BETWEEN_TRIES);
+        thread::sleep(LOAD_RETRY_DELAY);
     }
     let _ = fs::remove_file(&plist_path);
     Err(last_failure)
 }
 
-pub fn stop_running(job: &BackgroundJob) -> Result<(), String> {
+pub fn stop_and_uninstall(job: &BackgroundJob) -> Result<(), String> {
     let plist_path = plist_path(job)?;
     let was_set_to_run = plist_path.exists();
     if was_set_to_run {
@@ -54,7 +54,7 @@ pub fn stop_running(job: &BackgroundJob) -> Result<(), String> {
     launchctl(&["bootout", &service])
 }
 
-pub fn is_set_to_run(job: &BackgroundJob) -> bool {
+pub fn is_installed(job: &BackgroundJob) -> bool {
     plist_path(job).is_ok_and(|plist_path| plist_path.exists())
 }
 

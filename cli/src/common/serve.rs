@@ -5,9 +5,9 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::common::accounts::Accounts;
 use crate::common::agent_chart::{draw_tokens_per_agent, format_day, Audience};
+use crate::common::database::Database;
 use crate::common::parse_run::read_new_transcript_lines;
-use crate::common::store::Store;
-use crate::common::writing_turn::WritingTurn;
+use crate::common::write_lock::WriteLock;
 
 const LOOPBACK_ADDRESS: &str = "127.0.0.1";
 const SITE_PAGE: &str = include_str!("site/index.html");
@@ -24,8 +24,8 @@ const WIDEST_CHART: f64 = 4000.0;
 const CHART_WIDTH_WHEN_NONE_IS_ASKED: f64 = 760.0;
 
 pub struct Site<'site> {
-    pub store: &'site Store,
-    pub store_path: &'site Path,
+    pub database: &'site Database,
+    pub database_path: &'site Path,
     pub transcript_paths: &'site [PathBuf],
     pub port: u16,
 }
@@ -111,7 +111,7 @@ impl Site<'_> {
     }
 
     fn accounts(&self) -> Result<Accounts, String> {
-        Accounts::open(self.store_path)
+        Accounts::open(self.database_path)
     }
 
     fn session_reply(&self, session_id: &str) -> Result<Reply, String> {
@@ -148,7 +148,7 @@ impl Site<'_> {
                 "headline": "the farm reads new lines by itself",
             })));
         };
-        let parse_run = read_new_transcript_lines(self.store, self.transcript_paths)?;
+        let parse_run = read_new_transcript_lines(self.database, self.transcript_paths)?;
         Ok(Reply::json(&json!({
             "lines_added": parse_run.lines_added,
             "files_with_new_lines": parse_run.files_with_new_lines,
@@ -156,8 +156,8 @@ impl Site<'_> {
         })))
     }
 
-    fn turn_to_write(&self) -> Result<Option<WritingTurn>, String> {
-        WritingTurn::take(self.store_path)
+    fn turn_to_write(&self) -> Result<Option<WriteLock>, String> {
+        WriteLock::take(self.database_path)
     }
 
     fn was_sent_by_this_site(&self, request: &Request) -> bool {

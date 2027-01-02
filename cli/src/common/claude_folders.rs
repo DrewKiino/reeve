@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension};
 
-use crate::common::store::Store;
+use crate::common::database::Database;
 
 const TRANSCRIPTS_FOLDER_IN_A_CLAUDE_FOLDER: &str = "projects";
 
@@ -11,8 +11,8 @@ pub struct ClaudeFolder {
     pub transcripts_folder: PathBuf,
 }
 
-pub fn claude_folders(store: &Store) -> Result<Vec<ClaudeFolder>, String> {
-    store
+pub fn claude_folders(database: &Database) -> Result<Vec<ClaudeFolder>, String> {
+    database
         .connection()
         .prepare_cached("SELECT name, transcripts_folder FROM claude_folder WHERE is_watched = 1 ORDER BY claude_folder_id")
         .and_then(|mut statement| {
@@ -25,11 +25,11 @@ pub fn claude_folders(store: &Store) -> Result<Vec<ClaudeFolder>, String> {
                 })?
                 .collect()
         })
-        .map_err(|error| format!("the store failed while listing its Claude folders: {error}"))
+        .map_err(|error| format!("the database failed while listing its Claude folders: {error}"))
 }
 
 pub fn add_claude_folder(
-    store: &Store,
+    database: &Database,
     folder: &Path,
     name: Option<&str>,
 ) -> Result<ClaudeFolder, String> {
@@ -44,7 +44,7 @@ pub fn add_claude_folder(
     if name.is_empty() || name.contains(',') {
         return Err("a folder's name cannot be empty or hold a comma".to_owned());
     }
-    store
+    database
         .connection()
         .execute(
             "INSERT INTO claude_folder (name, transcripts_folder) VALUES (?1, ?2)
@@ -58,8 +58,8 @@ pub fn add_claude_folder(
     })
 }
 
-pub fn forget_claude_folder(store: &Store, name: &str) -> Result<(), String> {
-    let folders_forgotten = store
+pub fn forget_claude_folder(database: &Database, name: &str) -> Result<(), String> {
+    let folders_forgotten = database
         .connection()
         .execute(
             "UPDATE claude_folder SET is_watched = 0 WHERE name = ?1",
@@ -72,8 +72,8 @@ pub fn forget_claude_folder(store: &Store, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn folder_holding(store: &Store, transcript_path: &str) -> Result<Option<i64>, String> {
-    store
+pub fn folder_holding(database: &Database, transcript_path: &str) -> Result<Option<i64>, String> {
+    database
         .connection()
         .prepare_cached(
             "SELECT claude_folder_id FROM claude_folder
@@ -85,7 +85,9 @@ pub fn folder_holding(store: &Store, transcript_path: &str) -> Result<Option<i64
                 .query_row(params![transcript_path], |row| row.get(0))
                 .optional()
         })
-        .map_err(|error| format!("the store failed while finding a transcript's folder: {error}"))
+        .map_err(|error| {
+            format!("the database failed while finding a transcript's folder: {error}")
+        })
 }
 
 fn name_of_a_folder(transcripts_folder: &Path) -> String {

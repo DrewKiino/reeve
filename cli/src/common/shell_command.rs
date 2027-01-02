@@ -157,7 +157,7 @@ const PROGRAMS_WITH_SUBCOMMANDS: [ProgramWithSubcommands; 22] = [
     },
     ProgramWithSubcommands {
         program: "reeve",
-        flags_that_take_a_value: &["--store"],
+        flags_that_take_a_value: &["--database"],
         subcommand_words: 1,
     },
     ProgramWithSubcommands {
@@ -491,17 +491,17 @@ fn names_one_file(path: &str) -> bool {
 }
 
 fn without_dot_parts(root: &str, parts: &str) -> String {
-    let mut kept_parts: Vec<&str> = Vec::new();
+    let mut stored_parts: Vec<&str> = Vec::new();
     for part in parts.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                kept_parts.pop();
+                stored_parts.pop();
             }
-            _ => kept_parts.push(part),
+            _ => stored_parts.push(part),
         }
     }
-    format!("{root}/{}", kept_parts.join("/"))
+    format!("{root}/{}", stored_parts.join("/"))
 }
 
 #[derive(Default)]

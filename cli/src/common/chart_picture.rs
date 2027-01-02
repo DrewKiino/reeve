@@ -32,7 +32,7 @@ pub fn save_tokens_per_agent_picture(
 ) -> Result<(), String> {
     let chart = draw_tokens_per_agent(agent_runs, PICTURE_CHART_WIDTH, Audience::APicture);
     if chart.days.is_empty() {
-        return Err("the store holds no agents to chart".to_string());
+        return Err("the database holds no agents to chart".to_string());
     }
     let theme = dark_theme_variables();
     let width = PICTURE_CHART_WIDTH + 2.0 * CARD_PADDING;

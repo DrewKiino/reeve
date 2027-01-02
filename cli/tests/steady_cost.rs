@@ -1,7 +1,7 @@
 use std::fs;
 
+use reeve::database::Database;
 use reeve::parse_run::read_new_transcript_lines;
-use reeve::store::Store;
 
 mod sessions;
 use sessions::{append, turns, TURNS_BETWEEN_COMPACTIONS};
@@ -13,13 +13,13 @@ fn rows_written_for_the_same_new_lines(folder: &std::path::Path, contexts_before
     fs::create_dir_all(&project).unwrap();
     let transcript = project.join(format!("session-of-{contexts_before}.jsonl"));
     let turns_before = contexts_before * TURNS_BETWEEN_COMPACTIONS;
-    let store = Store::open(&folder.join(format!("{contexts_before}.sqlite")))
+    let database = Database::open(&folder.join(format!("{contexts_before}.sqlite")))
         .unwrap()
-        .store;
+        .database;
     append(&transcript, &turns("main", 0..turns_before));
-    read_new_transcript_lines(&store, std::slice::from_ref(&transcript)).unwrap();
+    read_new_transcript_lines(&database, std::slice::from_ref(&transcript)).unwrap();
     let rows_written = || {
-        store
+        database
             .connection()
             .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
             .unwrap()
@@ -29,7 +29,7 @@ fn rows_written_for_the_same_new_lines(folder: &std::path::Path, contexts_before
         &transcript,
         &turns("main", turns_before..turns_before + TURNS_ADDED),
     );
-    read_new_transcript_lines(&store, &[transcript]).unwrap();
+    read_new_transcript_lines(&database, &[transcript]).unwrap();
     rows_written() - before
 }
 

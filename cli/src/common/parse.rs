@@ -12,15 +12,15 @@ use crate::common::conversation::{
     MessageWritten, PromptMarks, ToolOutcome, WhereItHappened, ENTRY_POINT_OF_THE_TERMINAL,
     ORIGIN_OF_A_PERSON,
 };
-use crate::common::kept_lines::{LinePacker, LineToKeep, LineUnpacker};
+use crate::common::database::{
+    AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, Database, FileTouchRow,
+    PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, ToolCallRow, ToolResultRow,
+    TranscriptFileProgress,
+};
+use crate::common::raw_lines::{LineCompressor, LineDecompressor, NewLine};
 use crate::common::rereading::input_of_a_tool_call;
 use crate::common::secrets::without_secrets;
 use crate::common::shell_command::{read_shell_command, FileTouched};
-use crate::common::store::{
-    AgentLaunchRow, AgentRow, AttachmentRow, BashProgramRow, CompactionRow, FileTouchRow,
-    PromptRow, RequestAttemptRow, RequestEntryRow, SessionFacts, Store, ToolCallRow, ToolResultRow,
-    TranscriptFileProgress,
-};
 use crate::common::timestamp::unix_milliseconds_from_iso_timestamp;
 use crate::common::tool_result_pictures::{measure_tool_result, ToolResultMeasure};
 use crate::common::transcript_files::TranscriptFile;
@@ -125,7 +125,7 @@ pub struct FileParseOutcome {
     pub lines_added: u64,
     pub lines_never_seen_before: u64,
     pub unparseable_lines: u64,
-    pub was_read_again_from_its_first_line: bool,
+    pub was_reset: bool,
     pub synthetic_assistant_entries: u64,
     pub requests_held_by_another_file: u64,
     pub tool_results_without_a_call: u64,
@@ -145,7 +145,7 @@ enum RecordKind {
 }
 
 struct FileReading<'reading> {
-    store: &'reading Store,
+    database: &'reading Database,
     transcript_file: &'reading TranscriptFile,
     transcript_file_id: i64,
     outcome: FileParseOutcome,
@@ -159,8 +159,8 @@ struct FileReading<'reading> {
 }
 
 pub fn parse_transcript_file(
-    store: &Store,
-    line_packer: &mut LinePacker,
+    database: &Database,
+    line_compressor: &mut LineCompressor,
     transcript_file: &TranscriptFile,
 ) -> Result<FileParseOutcome, String> {
     let transcript_path = transcript_file.path.display().to_string();
@@ -170,30 +170,30 @@ pub fn parse_transcript_file(
         .metadata()
         .map_err(|error| format!("{transcript_path} cannot be measured: {error}"))?
         .len();
-    store.begin()?;
-    let outcome = folder_holding(store, &transcript_path)
+    database.begin()?;
+    let outcome = folder_holding(database, &transcript_path)
         .and_then(|claude_folder_id| {
-            store.transcript_file_checkpoint(&transcript_path, transcript_file, claude_folder_id)
+            database.transcript_file_checkpoint(&transcript_path, transcript_file, claude_folder_id)
         })
         .and_then(|checkpoint| {
             let read_from_byte =
                 (file_length >= checkpoint.bytes_read).then_some(checkpoint.bytes_read);
             let mut reading =
-                FileReading::of(store, transcript_file, checkpoint.transcript_file_id)?;
-            reading.read_new_lines(line_packer, file, read_from_byte)?;
+                FileReading::of(database, transcript_file, checkpoint.transcript_file_id)?;
+            reading.read_new_lines(line_compressor, file, read_from_byte)?;
             Ok(reading.outcome)
         });
-    finish(store, outcome)
+    finish(database, outcome)
 }
 
-pub fn read_kept_lines_again(
-    store: &Store,
-    line_unpacker: &LineUnpacker,
+pub fn reparse_raw_lines(
+    database: &Database,
+    line_decompressor: &LineDecompressor,
     transcript_file: &TranscriptFile,
     transcript_file_id: i64,
-    records_read_again: &mut HashSet<i64>,
+    reparsed_record_ids: &mut HashSet<i64>,
 ) -> Result<FileParseOutcome, String> {
-    let kept_lines: Vec<(u64, i64)> = store
+    let raw_lines: Vec<(u64, i64)> = database
         .connection()
         .prepare_cached(
             "SELECT byte_offset, record_id FROM transcript_line WHERE transcript_file_id = ?1 ORDER BY byte_offset",
@@ -205,17 +205,17 @@ pub fn read_kept_lines_again(
                 })?
                 .collect()
         })
-        .map_err(|error| format!("the store failed while listing a transcript's lines: {error}"))?;
-    store.begin()?;
+        .map_err(|error| format!("the database failed while listing a transcript's lines: {error}"))?;
+    database.begin()?;
     let outcome =
-        FileReading::of(store, transcript_file, transcript_file_id).and_then(|mut reading| {
-            for (byte_offset, record_id) in kept_lines {
-                if !records_read_again.insert(record_id) {
+        FileReading::of(database, transcript_file, transcript_file_id).and_then(|mut reading| {
+            for (byte_offset, record_id) in raw_lines {
+                if !reparsed_record_ids.insert(record_id) {
                     continue;
                 }
-                let line = line_unpacker
-                    .line_of_a_record(store.connection(), record_id)?
-                    .ok_or("a transcript line names a record that is not kept")?;
+                let line = line_decompressor
+                    .line_of_a_record(database.connection(), record_id)?
+                    .ok_or("a transcript line names a record that is not in the database")?;
                 if !line.is_empty() {
                     reading.record_id = record_id;
                     reading.read_line(&line, byte_offset, serde_json::from_slice(&line).ok())?;
@@ -225,20 +225,20 @@ pub fn read_kept_lines_again(
             reading.write_what_the_lines_add_up_to()?;
             Ok(reading.outcome)
         });
-    finish(store, outcome)
+    finish(database, outcome)
 }
 
 fn finish(
-    store: &Store,
+    database: &Database,
     outcome: Result<FileParseOutcome, String>,
 ) -> Result<FileParseOutcome, String> {
     match outcome {
         Ok(outcome) => {
-            store.commit()?;
+            database.commit()?;
             Ok(outcome)
         }
         Err(failure) => {
-            store.roll_back();
+            database.roll_back();
             Err(failure)
         }
     }
@@ -246,12 +246,12 @@ fn finish(
 
 impl<'reading> FileReading<'reading> {
     fn of(
-        store: &'reading Store,
+        database: &'reading Database,
         transcript_file: &'reading TranscriptFile,
         transcript_file_id: i64,
     ) -> Result<FileReading<'reading>, String> {
         let reading = FileReading {
-            store,
+            database,
             transcript_file,
             transcript_file_id,
             outcome: FileParseOutcome::default(),
@@ -261,7 +261,7 @@ impl<'reading> FileReading<'reading> {
             working_directory: None,
             home_directory: home_folder().and_then(|home| home.to_str().map(in_one_spelling)),
             was_launched_by_an_agent: !transcript_file.is_main_thread
-                || store.is_known_as_launched(&transcript_file.agent_id)?,
+                || database.is_known_as_launched(&transcript_file.agent_id)?,
             record_id: 0,
         };
         reading.record_session_and_agent()?;
@@ -270,7 +270,7 @@ impl<'reading> FileReading<'reading> {
 
     fn read_new_lines(
         &mut self,
-        line_packer: &mut LinePacker,
+        line_compressor: &mut LineCompressor,
         file: File,
         read_from_byte: Option<u64>,
     ) -> Result<(), String> {
@@ -278,9 +278,9 @@ impl<'reading> FileReading<'reading> {
         let first_new_byte = match read_from_byte {
             Some(first_new_byte) => first_new_byte,
             None => {
-                self.store
-                    .forget_transcript_file_progress(self.transcript_file_id)?;
-                self.outcome.was_read_again_from_its_first_line = true;
+                self.database
+                    .reset_transcript_file(self.transcript_file_id)?;
+                self.outcome.was_reset = true;
                 0
             }
         };
@@ -304,9 +304,9 @@ impl<'reading> FileReading<'reading> {
             }
             let line = without_secrets(&line_with_its_end[..line_with_its_end.len() - 1]);
             let head = serde_json::from_slice::<RecordHead>(&line).ok();
-            let kept_line = line_packer.keep_line(
-                self.store.connection(),
-                &LineToKeep {
+            let stored_line = line_compressor.store_line(
+                self.database.connection(),
+                &NewLine {
                     transcript_file_id: self.transcript_file_id,
                     byte_offset: line_byte_offset,
                     session_id: &self.transcript_file.session_id,
@@ -321,9 +321,9 @@ impl<'reading> FileReading<'reading> {
             )?;
             if !line.is_empty() {
                 self.outcome.lines_added += 1;
-                if !kept_line.was_already_kept {
+                if !stored_line.already_exists {
                     self.outcome.lines_never_seen_before += 1;
-                    self.record_id = kept_line.record_id;
+                    self.record_id = stored_line.record_id;
                     self.read_line(&line, line_byte_offset, head)?;
                 }
             }
@@ -331,33 +331,34 @@ impl<'reading> FileReading<'reading> {
         }
         self.outcome.bytes_added = line_byte_offset - first_new_byte;
         self.write_what_the_lines_add_up_to()?;
-        self.store.advance_transcript_file(&TranscriptFileProgress {
-            transcript_file_id: self.transcript_file_id,
-            bytes_read: line_byte_offset,
-            lines_added: self.outcome.lines_added,
-            unparseable_lines_added: self.outcome.unparseable_lines,
-            harness_version: self.harness_version.as_deref(),
-        })
+        self.database
+            .advance_transcript_file(&TranscriptFileProgress {
+                transcript_file_id: self.transcript_file_id,
+                bytes_read: line_byte_offset,
+                lines_added: self.outcome.lines_added,
+                unparseable_lines_added: self.outcome.unparseable_lines,
+                harness_version: self.harness_version.as_deref(),
+            })
     }
 
     fn write_what_the_lines_add_up_to(&self) -> Result<(), String> {
-        self.store.apply_session_facts(
+        self.database.apply_session_facts(
             &self.transcript_file.session_id,
             &self.transcript_file.agent_id,
             &self.session_facts,
         )?;
         if self.outcome.lines_added > 0 || self.outcome.lines_never_seen_before > 0 {
-            self.store
-                .note_new_lines_of(&self.transcript_file.agent_id)?;
+            self.database
+                .mark_agent_run_pending(&self.transcript_file.agent_id)?;
         }
         if self.outcome.lines_never_seen_before > 0 {
-            self.store.note_that_it_awaits_accounting(
+            self.database.mark_attribution_pending(
                 &self.transcript_file.session_id,
                 &self.transcript_file.agent_id,
             )?;
         }
         for (record_type, tally) in &self.outcome.record_type_tallies {
-            self.store.add_record_type_count(
+            self.database.add_record_type_count(
                 self.transcript_file_id,
                 record_type,
                 tally.handling.stored_name(),
@@ -378,10 +379,10 @@ impl<'reading> FileReading<'reading> {
 
     fn record_session_and_agent(&self) -> Result<(), String> {
         let transcript_file = self.transcript_file;
-        self.store
+        self.database
             .ensure_session(&transcript_file.session_id, &transcript_file.project_folder)?;
         let subagent_meta = transcript_file.subagent_meta();
-        self.store.upsert_agent(&AgentRow {
+        self.database.upsert_agent(&AgentRow {
             agent_id: &transcript_file.agent_id,
             session_id: &transcript_file.session_id,
             is_main_thread: transcript_file.is_main_thread,
@@ -512,7 +513,7 @@ impl<'reading> FileReading<'reading> {
         let content_blocks = content_blocks.unwrap_or_default();
         let usage = message.usage.unwrap_or_default();
         let cache_write_by_lifetime = usage.cache_creation.unwrap_or_default();
-        self.store.upsert_request_entry(&RequestEntryRow {
+        self.database.upsert_request_entry(&RequestEntryRow {
             message_id,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
@@ -555,7 +556,7 @@ impl<'reading> FileReading<'reading> {
                 written.and_then(|(_, text)| serde_json::from_str::<String>(text.get()).ok())
             {
                 record_message(
-                    self.store.connection(),
+                    self.database.connection(),
                     &MessageWritten {
                         place: self.where_it_happened(),
                         position,
@@ -580,7 +581,7 @@ impl<'reading> FileReading<'reading> {
             else {
                 return Ok(false);
             };
-            self.store.insert_tool_call(&ToolCallRow {
+            self.database.insert_tool_call(&ToolCallRow {
                 tool_call_id,
                 message_id,
                 session_id: &self.transcript_file.session_id,
@@ -611,7 +612,7 @@ impl<'reading> FileReading<'reading> {
         let launch_input = tool_input
             .and_then(|tool_input| serde_json::from_str::<AgentLaunchInput>(tool_input.get()).ok());
         let launch_input = launch_input.as_ref();
-        self.store.insert_agent_launch(&AgentLaunchRow {
+        self.database.insert_agent_launch(&AgentLaunchRow {
             tool_call_id,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
@@ -628,17 +629,17 @@ impl<'reading> FileReading<'reading> {
         tool_call_id: &str,
         launched_session_id: &str,
     ) -> Result<(), String> {
-        let Some(called_tool) = self.store.called_tool(tool_call_id)? else {
+        let Some(called_tool) = self.database.called_tool(tool_call_id)? else {
             return Ok(());
         };
-        let call_line = LineUnpacker::default()
-            .line_of_a_record(self.store.connection(), called_tool.call_record_id)?;
+        let call_line = LineDecompressor::default()
+            .line_of_a_record(self.database.connection(), called_tool.call_record_id)?;
         let launch_input = call_line
             .as_deref()
             .and_then(|line| input_of_a_tool_call(line, tool_call_id))
             .and_then(|input| serde_json::from_str::<AgentLaunchInput>(input).ok());
         let launch_input = launch_input.as_ref();
-        self.store.insert_agent_launch(&AgentLaunchRow {
+        self.database.insert_agent_launch(&AgentLaunchRow {
             tool_call_id,
             session_id: &called_tool.session_id,
             agent_id: &called_tool.agent_id,
@@ -648,7 +649,7 @@ impl<'reading> FileReading<'reading> {
             continues_an_agent: launch_input.is_some_and(|input| input.continue_agent.is_some()),
             launched_ms: called_tool.called_ms,
         })?;
-        self.store
+        self.database
             .record_launched_session(tool_call_id, launched_session_id)
     }
 
@@ -689,7 +690,7 @@ impl<'reading> FileReading<'reading> {
                 self.home_directory.as_deref(),
             );
             for (position, program_run) in shell_command_reading.program_runs.iter().enumerate() {
-                self.store.insert_bash_program(&BashProgramRow {
+                self.database.insert_bash_program(&BashProgramRow {
                     tool_call_id,
                     position,
                     session_id: &self.transcript_file.session_id,
@@ -701,7 +702,7 @@ impl<'reading> FileReading<'reading> {
                 shell_command_reading.ticket_commands.iter().enumerate()
             {
                 record_ticket_action(
-                    self.store.connection(),
+                    self.database.connection(),
                     self.where_it_happened(),
                     tool_call_id,
                     position,
@@ -712,7 +713,7 @@ impl<'reading> FileReading<'reading> {
             shell_command_reading.files_touched
         };
         for (position, file_touched) in files_touched.iter().enumerate() {
-            self.store.insert_file_touch(&FileTouchRow {
+            self.database.insert_file_touch(&FileTouchRow {
                 tool_call_id,
                 position,
                 session_id: &self.transcript_file.session_id,
@@ -729,7 +730,7 @@ impl<'reading> FileReading<'reading> {
         {
             return Ok(*is_held_by_another_file);
         }
-        let holding_file_id = self.store.transcript_file_holding_request(message_id)?;
+        let holding_file_id = self.database.transcript_file_holding_request(message_id)?;
         let is_held_by_another_file = holding_file_id
             .is_some_and(|holding_file_id| holding_file_id != self.transcript_file_id);
         if is_held_by_another_file {
@@ -772,20 +773,21 @@ impl<'reading> FileReading<'reading> {
                 let result_measure = block
                     .content
                     .map_or(ToolResultMeasure::EMPTY, measure_tool_result);
-                let was_the_first_result = self.store.record_first_tool_result(&ToolResultRow {
-                    tool_call_id,
-                    returned_ms: record_ms,
-                    result_json_bytes: block.content.map_or(0, |result| result.get().len()),
-                    result_text_bytes: result_measure.text_bytes,
-                    result_image_count: result_measure.image_count,
-                    result_image_tokens: result_measure.image_tokens,
-                    is_error: block.is_error.unwrap_or(false),
-                    result_byte_offset: line_byte_offset,
-                    result_record_id: self.record_id,
-                })?;
+                let was_the_first_result =
+                    self.database.record_first_tool_result(&ToolResultRow {
+                        tool_call_id,
+                        returned_ms: record_ms,
+                        result_json_bytes: block.content.map_or(0, |result| result.get().len()),
+                        result_text_bytes: result_measure.text_bytes,
+                        result_image_count: result_measure.image_count,
+                        result_image_tokens: result_measure.image_tokens,
+                        is_error: block.is_error.unwrap_or(false),
+                        result_byte_offset: line_byte_offset,
+                        result_record_id: self.record_id,
+                    })?;
                 if was_the_first_result {
                     record_what_a_tool_changed(
-                        self.store.connection(),
+                        self.database.connection(),
                         &ToolOutcome {
                             place: self.where_it_happened(),
                             tool_call_id,
@@ -795,7 +797,7 @@ impl<'reading> FileReading<'reading> {
                         },
                     )?;
                 }
-                if !was_the_first_result && !self.store.tool_call_is_known(tool_call_id)? {
+                if !was_the_first_result && !self.database.tool_call_is_known(tool_call_id)? {
                     self.outcome.tool_results_without_a_call += 1;
                 }
                 let launched_session_id = block
@@ -808,10 +810,10 @@ impl<'reading> FileReading<'reading> {
                             .find(|session_id| *session_id != self.transcript_file.session_id)
                     });
                 if let Some(launched_session_id) = launched_session_id {
-                    if self.store.launch_awaits_its_agent(tool_call_id)? {
-                        self.store
+                    if self.database.launch_awaits_its_agent(tool_call_id)? {
+                        self.database
                             .record_launched_session(tool_call_id, launched_session_id)?;
-                    } else if !self.store.launch_is_known(tool_call_id)? {
+                    } else if !self.database.launch_is_known(tool_call_id)? {
                         self.record_the_launch_a_result_names(tool_call_id, launched_session_id)?;
                     }
                 }
@@ -840,7 +842,7 @@ impl<'reading> FileReading<'reading> {
             false,
             content,
         )?;
-        self.store.insert_prompt(&PromptRow {
+        self.database.insert_prompt(&PromptRow {
             record_uuid,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
@@ -883,7 +885,7 @@ impl<'reading> FileReading<'reading> {
         for (position, text) in texts.iter().enumerate() {
             let (author, kind) = who_wrote_a_prompt(marks, text);
             record_message(
-                self.store.connection(),
+                self.database.connection(),
                 &MessageWritten {
                     place: self.where_it_happened(),
                     position,
@@ -910,7 +912,7 @@ impl<'reading> FileReading<'reading> {
         let (Some(started_ms), Some(request_ref)) = (record_ms, record.id.as_deref()) else {
             return Ok(false);
         };
-        self.store.insert_request_attempt(&RequestAttemptRow {
+        self.database.insert_request_attempt(&RequestAttemptRow {
             request_ref,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
@@ -971,7 +973,7 @@ impl<'reading> FileReading<'reading> {
                     .map_or(0, |content| content.get().len())
             })
             .sum();
-        self.store.insert_attachment(&AttachmentRow {
+        self.database.insert_attachment(&AttachmentRow {
             record_uuid,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
@@ -1003,7 +1005,7 @@ impl<'reading> FileReading<'reading> {
         else {
             return Ok(false);
         };
-        self.store.insert_compaction(&CompactionRow {
+        self.database.insert_compaction(&CompactionRow {
             record_uuid,
             session_id: &self.transcript_file.session_id,
             agent_id: &self.transcript_file.agent_id,
